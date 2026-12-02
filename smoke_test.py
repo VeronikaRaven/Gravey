@@ -24,9 +24,9 @@ def main():
     f = FiltrationCalculator(POINTS, layers, points_per_meter=1.5)
     fr = f.solve(water_points=WATER, bc={"left_head": 4.0})
     assert fr, f"Фильтрация: {f.error}"
-    print(f"[OK] Фильтрация: узлов {fr['nodes']}, элементов {fr['elements']}, "
-          f"эквипотенциалей {len(fr['equipotentials'])}, линий тока {len(fr['streamlines'])}, "
-          f"Q≈{fr['discharge']:.4g}")
+    print(f"[OK] Фильтрация: узлов {len(fr.nodes)}, элементов {len(fr.elements)}, "
+          f"эквипотенциалей {len(fr.equipotentials)}, линий тока {len(fr.streamlines)}, "
+          f"Q≈{fr.discharge.get('left', 0):.4g}")
 
     t = ThermalCalculator(POINTS)
     curve = t.solve(T_air=-20, days=10, delta_x=1.0)

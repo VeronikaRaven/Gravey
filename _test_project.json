@@ -1,0 +1,120 @@
+{
+  "format_version": 2,
+  "app": "Gravey 0.2.0",
+  "saved_at": "2026-12-02T04:04:59",
+  "name": "Безымянный проект",
+  "model": {
+    "points": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        6
+      ],
+      [
+        8,
+        6
+      ],
+      [
+        20,
+        0
+      ],
+      [
+        0,
+        0
+      ]
+    ],
+    "water_points": [
+      [
+        0,
+        4.0
+      ],
+      [
+        8,
+        3.5
+      ],
+      [
+        20,
+        0.5
+      ]
+    ],
+    "layers": [
+      {
+        "name": "Песок",
+        "polygon": [
+          [
+            8,
+            6
+          ],
+          [
+            20,
+            0
+          ],
+          [
+            14,
+            0
+          ],
+          [
+            8,
+            3
+          ]
+        ],
+        "color": "#FFFFBA",
+        "enabled": true,
+        "number": 1,
+        "uid": 1,
+        "gamma": 18.0,
+        "gamma_sat": 0.0,
+        "c": 1.0,
+        "c_wet": 0.5,
+        "phi": 30.0,
+        "k_c": 0.5,
+        "k_phi": 0.95,
+        "h_cap": 0.3,
+        "c_h_factor": 1.0,
+        "k_x": 5.0,
+        "k_z": 3.0,
+        "anisotropy_angle": 0.0,
+        "E": 30000.0,
+        "nu": 0.3,
+        "porosity": 0.38,
+        "moisture": 0.18,
+        "rho_dry": 1.65,
+        "rho_sat": 1.95,
+        "xi": 0.5,
+        "consolidation_u": 1.0,
+        "lambda_frozen": 1.8,
+        "lambda_thawed": 1.2,
+        "C_frozen": 1800000.0,
+        "C_thawed": 2200000.0,
+        "placement_day": 0.0,
+        "placement_temp": 5.0,
+        "use_preset": false
+      }
+    ],
+    "is_closed": false,
+    "soil": {
+      "gamma": 19.0,
+      "c": 15.0,
+      "phi": 18.0
+    },
+    "obj_type": "permanent",
+    "method": "bishop",
+    "num_slices": 30,
+    "search_settings": {
+      "nx": 11,
+      "ny": 11,
+      "nr": 5
+    },
+    "filtration_bc": {},
+    "thermal": {
+      "t_air": -20.0,
+      "days": 30,
+      "t_init": 5.0
+    }
+  },
+  "variants": [],
+  "results": {}
+}

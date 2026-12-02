@@ -216,7 +216,7 @@ class SlopeCalculator:
         if search_region:                     # пользовательская область поиска
             rx0, ry0, rx1, ry1 = search_region
         else:
-            rx0, ry1 = xmin, xmax
+            rx0, rx1 = xmin, xmax
             ry0, ry1 = ymax + 0.1 * h, ymax + 1.6 * h
 
         results = []

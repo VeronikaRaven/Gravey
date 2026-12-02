@@ -41,6 +41,8 @@ class SoilLayer:
     moisture: float = 0.25
     rho_dry: float = 1.58        # т/м³
     rho_sat: float = 1.95        # т/м³
+    xi: float = 0.5              # коэффициент бокового давления (таблица Word)
+    consolidation_u: float = 1.0 # степень консолидации U (таблица Word)
 
     # thermal (этап 4)
     lambda_frozen: float = 1.8

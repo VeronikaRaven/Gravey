@@ -106,7 +106,12 @@ class SlopeCanvas(tk.Canvas):
         self.app.update_status_scale()
 
     def fit_view(self):
-        pts = self.project.points
+        # Вписываем в окно не только внешний контур, но и воду, внутренние
+        # фигуры/слои и незавершённый контур, который пользователь сейчас рисует.
+        pts = list(self.project.points) + list(self.project.water_points)
+        for layer in self.project.layers:
+            pts.extend(layer.polygon)
+        pts.extend(self.app.current_layer_pts)
         if len(pts) < 2:
             self.reset_scale()
             return
@@ -128,8 +133,10 @@ class SlopeCanvas(tk.Canvas):
         self.delete("all")
         self.draw_grid()
         self.draw_axes()
-        self.draw_layers()
+        # Сначала контур основания, затем внутренние слои поверх заливки:
+        # иначе заливка откоса скрывает нарисованные внутри фигуры.
         self.draw_slope()
+        self.draw_layers()
         self.draw_water()
         self.draw_overlay()
 
@@ -335,12 +342,23 @@ class SlopeCanvas(tk.Canvas):
         self.redraw()
 
     def on_double_click(self, event):
+        # Во время построения внутренней фигуры двойной щелчок — это
+        # обычное добавление вершины, а не открытие свойств существующего слоя.
+        if self.app.layer_mode:
+            return
         mx, my = self.screen_to_model(event.x, event.y)
         idx = self.project.layers.hit_index((mx, my))
         if idx is not None:
             self.app.edit_layer_dialog(idx)
 
     def on_right_click(self, event):
+        # В режиме рисования правый щелчок отменяет последнюю вершину
+        # незавершённой внутренней фигуры, не затрагивая готовые контуры.
+        if self.app.layer_mode:
+            if self.app.current_layer_pts:
+                self.app.current_layer_pts.pop()
+                self.redraw()
+            return
         mx, my = self.screen_to_model(event.x, event.y)
         pr = self.project
         for lst in (pr.water_points, pr.points):
@@ -354,6 +372,8 @@ class SlopeCanvas(tk.Canvas):
                     return
 
     def on_left_drag(self, event):
+        if self.app.layer_mode:
+            return
         if self.drag_idx is None and self.drag_water_idx is None:
             return
         mx, my = self.screen_to_model(event.x, event.y)
@@ -394,6 +414,8 @@ class LayerDialog(tk.Toplevel):
         ("moisture", "Влажность W", float),
         ("rho_dry", "ρ сухого, т/м³", float),
         ("rho_sat", "ρ насыщенного, т/м³", float),
+        ("xi", "Коэффициент бокового давления ξ", float),
+        ("consolidation_u", "Степень консолидации U", float),
         ("placement_day", "День отсыпки (этап 4)", float),
         ("placement_temp", "Температура отсыпки, °C", float),
     ]
@@ -615,13 +637,15 @@ class App:
         tools = ttk.LabelFrame(left, text="Инструменты", padding=5)
         tools.pack(fill=tk.X, pady=4)
         ttk.Button(tools, text="Очистить всё", command=self.clear_canvas).pack(fill=tk.X, pady=2)
+        ttk.Button(tools, text="РАССЧИТАТЬ УСТОЙЧИВОСТЬ (FS)",
+                   command=self.calculate_stability).pack(fill=tk.X, pady=(5, 7), ipady=7)
         self.btn_water = ttk.Button(tools, text="Режим УГВ: выкл", command=self.toggle_water_mode)
         self.btn_water.pack(fill=tk.X, pady=2)
         row = ttk.Frame(tools)
         row.pack(fill=tk.X, pady=2)
         ttk.Button(row, text="Сброс масштаба",
                    command=lambda: self.canvas.reset_scale()).pack(side=tk.LEFT, expand=True, fill=tk.X)
-        ttk.Button(row, text="Вписать",
+        ttk.Button(row, text="Вписать чертёж",
                    command=lambda: self.canvas.fit_view()).pack(side=tk.LEFT, expand=True, fill=tk.X)
         sc = ttk.Frame(tools)
         sc.pack(fill=tk.X, pady=2)
@@ -649,18 +673,24 @@ class App:
 
         lay = ttk.LabelFrame(left, text="Слои грунта", padding=5)
         lay.pack(fill=tk.X, pady=4)
-        ttk.Button(lay, text="Нарисовать слой", command=self.start_layer_drawing).pack(fill=tk.X, pady=2)
-        ttk.Button(lay, text="Завершить слой", command=self.finish_layer_drawing).pack(fill=tk.X, pady=2)
-        self.layer_listbox = tk.Listbox(lay, height=4, font=("Arial", 9))
+        ttk.Button(lay, text="Нарисовать внутреннюю фигуру / слой",
+                   command=self.start_layer_drawing).pack(fill=tk.X, pady=2)
+        ttk.Button(lay, text="Завершить фигуру",
+                   command=self.finish_layer_drawing).pack(fill=tk.X, pady=2)
+        self.layer_listbox = tk.Listbox(lay, height=4, font=("Arial", 9), exportselection=False)
         self.layer_listbox.pack(fill=tk.X, pady=4)
+        self.layer_listbox.bind("<<ListboxSelect>>", self.on_layer_selected)
         self.layer_listbox.bind("<Double-Button-1>",
                                 lambda e: self.edit_layer_dialog(self.sel_layer()))
-        r = ttk.Frame(lay)
-        r.pack(fill=tk.X)
-        ttk.Button(r, text="Свойства",
-                   command=lambda: self.edit_layer_dialog(self.sel_layer())).pack(side=tk.LEFT, expand=True, fill=tk.X)
-        ttk.Button(r, text="Вкл/выкл", command=self.toggle_layer).pack(side=tk.LEFT, expand=True, fill=tk.X)
-        ttk.Button(lay, text="Удалить слой", command=self.delete_selected_layer).pack(fill=tk.X, pady=2)
+        ttk.Label(lay, text="Двойной щелчок по слою — свойства",
+                  foreground="#666666").pack(anchor=tk.W)
+        self.layer_enabled_var = tk.BooleanVar(value=False)
+        self.layer_enabled_check = ttk.Checkbutton(
+            lay, text="Учитывать выбранный слой в расчёте",
+            variable=self.layer_enabled_var, command=self.apply_layer_enabled)
+        self.layer_enabled_check.pack(anchor=tk.W, pady=3)
+        ttk.Button(lay, text="Удалить выбранный слой",
+                   command=self.delete_selected_layer).pack(fill=tk.X, pady=2)
 
         calc = ttk.LabelFrame(left, text="Расчёт", padding=5)
         calc.pack(fill=tk.X, pady=4)
@@ -677,9 +707,6 @@ class App:
         self.ent_slices = ttk.Entry(calc)
         self.ent_slices.insert(0, "30")
         self.ent_slices.pack(fill=tk.X)
-        ttk.Button(calc, text="РАССЧИТАТЬ FS",
-                   command=self.calculate_stability).pack(fill=tk.X, pady=8, ipady=8)
-
         right = ttk.Frame(tab, width=250)
         right.pack(side=tk.RIGHT, fill=tk.Y, padx=5, pady=5)
         right.pack_propagate(False)
@@ -808,15 +835,24 @@ class App:
             self.layer_mode = True
             self.water_mode = False
             self.btn_water.config(text="Режим УГВ: выкл")
-            self.status_obj.set("Объект: рисование слоя")
+            self.status_obj.set("Объект: внутренняя фигура — добавляйте вершины на чертеже")
             dlg.destroy()
-            messagebox.showinfo("Слой", "Кликайте вершины слоя, затем «Завершить слой».")
+            self.canvas.redraw()
+            messagebox.showinfo(
+                "Рисование внутренней фигуры",
+                "Щёлкайте ЛЕВОЙ кнопкой мыши по холсту, чтобы добавить вершины фигуры.\n"
+                "Правый щелчок отменяет последнюю вершину.\n"
+                "Нажмите «Завершить фигуру», когда закончите."
+            )
 
         ttk.Button(dlg, text="OK", command=ok).pack(pady=8)
 
     def finish_layer_drawing(self):
+        if not self.layer_mode:
+            messagebox.showinfo("Рисование", "Сначала нажмите «Нарисовать внутреннюю фигуру / слой».")
+            return
         if len(self.current_layer_pts) < 3:
-            messagebox.showwarning("Слой", "Нужно минимум 3 точки.")
+            messagebox.showwarning("Слой", "Для внутренней фигуры нужно минимум 3 вершины.")
             return
         self.history.push(self.project.get_state(), "добавление слоя")
         layer = SoilLayer.from_preset(self.current_layer_preset,
@@ -828,14 +864,47 @@ class App:
         self.status_obj.set("Объект: контур")
         self.update_layer_list()
         self.canvas.redraw()
+        messagebox.showinfo("Слой", "Внутренняя фигура добавлена. Выберите её в списке для свойств или отключения.")
 
-    def update_layer_list(self):
+    def update_layer_list(self, select_idx=None):
+        if select_idx is None:
+            select_idx = self.sel_layer() if hasattr(self, "layer_listbox") else None
         self.layer_listbox.delete(0, tk.END)
         for l in self.project.layers:
             mark = "☑" if l.enabled else "☐"
             src = "спр" if getattr(l, "use_preset", False) else "лаб"
             self.layer_listbox.insert(tk.END, f"{mark} {l.number}. {l.name} "
                                               f"[{src}] k_x={l.k_x:g}, k_z={l.k_z:g}")
+        if select_idx is not None and 0 <= select_idx < len(self.project.layers):
+            self.layer_listbox.selection_set(select_idx)
+            self.layer_listbox.activate(select_idx)
+        self.sync_layer_enabled_control()
+
+    def on_layer_selected(self, event=None):
+        self.sync_layer_enabled_control()
+
+    def sync_layer_enabled_control(self):
+        idx = self.sel_layer()
+        if idx is None:
+            self.layer_enabled_var.set(False)
+            self.layer_enabled_check.state(["disabled"])
+        else:
+            self.layer_enabled_var.set(bool(self.project.layers[idx].enabled))
+            self.layer_enabled_check.state(["!disabled"])
+
+    def apply_layer_enabled(self):
+        idx = self.sel_layer()
+        if idx is None:
+            return
+        layer = self.project.layers[idx]
+        new_value = bool(self.layer_enabled_var.get())
+        if layer.enabled == new_value:
+            return
+        self.history.push(self.project.get_state(), "изменение активности слоя")
+        layer.enabled = new_value
+        self.update_layer_list(select_idx=idx)
+        self.canvas.redraw()
+        self.redraw_filtration()
 
     def edit_layer_dialog(self, idx):
         if idx is None:
@@ -847,18 +916,18 @@ class App:
             self.history.push(self.project.get_state(), "свойства слоя")
             for k, v in dlg.result.items():
                 setattr(layer, k, v)
-            self.update_layer_list()
+            self.update_layer_list(select_idx=idx)
             self.canvas.redraw()
             self.redraw_filtration()
 
     def toggle_layer(self):
+        # Совместимость со старыми командами: переключаем выбранный слой.
         idx = self.sel_layer()
         if idx is None:
+            messagebox.showinfo("Слои", "Сначала выберите слой в списке.")
             return
-        self.history.push(self.project.get_state(), "вкл/выкл слоя")
-        self.project.layers.toggle(idx)
-        self.update_layer_list()
-        self.canvas.redraw()
+        self.layer_enabled_var.set(not self.project.layers[idx].enabled)
+        self.apply_layer_enabled()
 
     def delete_selected_layer(self):
         idx = self.sel_layer()
@@ -866,7 +935,7 @@ class App:
             return
         self.history.push(self.project.get_state(), "удаление слоя")
         self.project.layers.remove(idx)
-        self.update_layer_list()
+        self.update_layer_list(select_idx=min(idx, len(self.project.layers) - 1))
         self.canvas.redraw()
 
     def update_soil_color(self, event=None):
