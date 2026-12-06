@@ -172,8 +172,8 @@ STABILITY_METHODS = {
     "morgenstern_price": "Моргенштерн-Прайс",
     "fem": "МКЭ (редукция прочности)",
 }
-IMPLEMENTED_METHODS = ("bishop",)     # остальные — этап 3
-
+# config.py
+IMPLEMENTED_METHODS = ("bishop", "janbu", "morgenstern_price", "fem")
 # --- Граничные условия фильтрации (по замечаниям руководителя) ---
 FILTRATION_BC_DEFAULTS = {
     "bottom_impermeable": True,   # низ всегда непроницаемый
