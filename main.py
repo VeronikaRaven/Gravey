@@ -1,9 +1,5 @@
 # main.py
-"""Gravey — калькулятор устойчивости откосов. GUI (tkinter).
-
-Этап 1: архитектура (geometry / layers / history / project), рабочие расчёты.
-Этап 2: фильтрация — анизотропия, строгие ГУ, гидродинамическая сетка, расходы.
-"""
+"""Gravey — калькулятор устойчивости откосов. GUI (tkinter)."""
 import csv
 import math
 import tkinter as tk
@@ -37,9 +33,11 @@ class SlopeCanvas(tk.Canvas):
 
         self.drag_idx = None
         self.drag_water_idx = None
+        self.drag_layer_idx = None  # Индекс слоя
+        self.drag_vertex_idx = None  # Индекс вершины
         self.pan_start = None
-        self.bc_mode = False              # режим назначения граничных условий
-        self.overlay = {}                 # результаты расчётов для отрисовки
+        self.bc_mode = False
+        self.overlay = {}
 
         self.bind("<Configure>", lambda e: self.redraw())
         self.bind("<Motion>", self.on_mouse_move)
@@ -57,7 +55,6 @@ class SlopeCanvas(tk.Canvas):
             self.bind("<ButtonRelease-1>", self.on_release)
             self.bind("<Double-Button-1>", self.on_double_click)
 
-    # ---------------------------------------------------- модель <-> экран
     def model_to_screen(self, x, y):
         return self.offset_x + x * self.scale, self.offset_y - y * self.scale
 
@@ -68,7 +65,6 @@ class SlopeCanvas(tk.Canvas):
     def project(self):
         return self.app.project
 
-    # ------------------------------------------------------------ навигация
     def on_zoom(self, event):
         if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
             f = ZOOM_FACTOR
@@ -106,8 +102,6 @@ class SlopeCanvas(tk.Canvas):
         self.app.update_status_scale()
 
     def fit_view(self):
-        # Вписываем в окно не только внешний контур, но и воду, внутренние
-        # фигуры/слои и незавершённый контур, который пользователь сейчас рисует.
         pts = list(self.project.points) + list(self.project.water_points)
         for layer in self.project.layers:
             pts.extend(layer.polygon)
@@ -121,35 +115,29 @@ class SlopeCanvas(tk.Canvas):
         h = max(self.winfo_height(), 300)
         span_x = max(max(xs) - min(xs), 1.0)
         span_y = max(max(ys) - min(ys), 1.0)
-        self.scale = max(MIN_SCALE, min(MAX_SCALE,
-                                        min(0.8 * w / span_x, 0.8 * h / span_y)))
+        self.scale = max(MIN_SCALE, min(MAX_SCALE, min(0.8 * w / span_x, 0.8 * h / span_y)))
         self.offset_x = 0.1 * w - min(xs) * self.scale
         self.offset_y = 0.9 * h + min(ys) * self.scale
         self.redraw()
         self.app.update_status_scale()
 
-    # ------------------------------------------------------------ отрисовка
     def redraw(self):
         self.delete("all")
         self.draw_grid()
         self.draw_axes()
-        # Сначала контур основания, затем внутренние слои поверх заливки:
-        # иначе заливка откоса скрывает нарисованные внутри фигуры.
         self.draw_slope()
         self.draw_layers()
         self.draw_water()
         self.draw_overlay()
 
-    draw = redraw  # совместимость со старыми вызовами
+    draw = redraw
 
     def draw_grid(self):
         w = max(self.winfo_width(), CANVAS_WIDTH)
         h = max(self.winfo_height(), CANVAS_HEIGHT)
         step_m = GRID_STEP_M
-        while step_m * self.scale < 12:
-            step_m *= 5
-        while step_m * self.scale > 120:
-            step_m /= 2
+        while step_m * self.scale < 12: step_m *= 5
+        while step_m * self.scale > 120: step_m /= 2
         step = step_m * self.scale
         x0 = self.offset_x % step
         while x0 < w:
@@ -174,17 +162,14 @@ class SlopeCanvas(tk.Canvas):
         if len(pts) > 1:
             sp = [self.model_to_screen(x, y) for x, y in pts]
             if self.project.is_closed and len(pts) > 2:
-                self.create_polygon(sp, outline=COLORS["slope"],
-                                    fill=self.app.soil_color, stipple="gray25", width=2)
+                self.create_polygon(sp, outline=COLORS["slope"], fill=self.app.soil_color, stipple="gray25", width=2)
             else:
-                self.create_line([c for p in sp for c in p],
-                                 fill=COLORS["slope"], width=2)
+                self.create_line([c for p in sp for c in p], fill=COLORS["slope"], width=2)
         if self.editable:
             for i, (x, y) in enumerate(pts):
                 sx, sy = self.model_to_screen(x, y)
                 self.create_oval(sx - 4, sy - 4, sx + 4, sy + 4, fill="red", outline="")
-                self.create_text(sx + 10, sy - 10, text=str(i + 1),
-                                 fill="red", font=("Arial", 8))
+                self.create_text(sx + 10, sy - 10, text=str(i + 1), fill="red", font=("Arial", 8))
 
     def draw_layers(self):
         for l in self.project.layers:
@@ -196,14 +181,19 @@ class SlopeCanvas(tk.Canvas):
                                 stipple="gray50" if l.enabled else "gray12", width=2)
             cx, cy = l.centroid
             scx, scy = self.model_to_screen(cx, cy)
-            self.create_text(scx, scy, text=f"{l.number}. {l.name}",
-                             font=("Arial", 9, "bold"))
+            self.create_text(scx, scy, text=f"{l.number}. {l.name}", font=("Arial", 9, "bold"))
+
+            # Отрисовка вершин для выбранного слоя
+            if self.app.sel_layer() is not None and l.number - 1 == self.app.sel_layer():
+                for (x, y) in l.polygon:
+                    sx, sy = self.model_to_screen(x, y)
+                    self.create_rectangle(sx - 4, sy - 4, sx + 4, sy + 4, fill="blue", outline="white")
+
         cur = self.app.current_layer_pts
         if cur:
             sp = [self.model_to_screen(x, y) for x, y in cur]
             if len(sp) > 1:
-                self.create_line([c for p in sp for c in p],
-                                 fill=self.app.current_layer_color, width=2, dash=(4, 2))
+                self.create_line([c for p in sp for c in p], fill=self.app.current_layer_color, width=2, dash=(4, 2))
             for x, y in cur:
                 sx, sy = self.model_to_screen(x, y)
                 self.create_oval(sx - 3, sy - 3, sx + 3, sy + 3, fill="orange", outline="")
@@ -212,12 +202,10 @@ class SlopeCanvas(tk.Canvas):
         wp = self.project.water_points
         if len(wp) > 1:
             sp = [self.model_to_screen(x, y) for x, y in wp]
-            self.create_line([c for p in sp for c in p], fill=COLORS["water"],
-                             width=2, dash=(6, 3))
+            self.create_line([c for p in sp for c in p], fill=COLORS["water"], width=2, dash=(6, 3))
         for x, y in wp:
             sx, sy = self.model_to_screen(x, y)
-            self.create_oval(sx - 3, sy - 3, sx + 3, sy + 3,
-                             fill=COLORS["water"], outline="")
+            self.create_oval(sx - 3, sy - 3, sx + 3, sy + 3, fill=COLORS["water"], outline="")
 
     def draw_overlay(self):
         for kind, data in self.overlay.items():
@@ -227,17 +215,15 @@ class SlopeCanvas(tk.Canvas):
                 pts, color, width, dash = data
                 if len(pts) > 1:
                     sp = [self.model_to_screen(x, y) for x, y in pts]
-                    self.create_line([c for p in sp for c in p], fill=color,
-                                     width=width, dash=dash)
+                    self.create_line([c for p in sp for c in p], fill=color, width=width, dash=dash)
             elif kind == "vectors":
                 centers, vx, vy, _ = data
                 for (cx, cy), dx, dy in zip(centers, vx, vy):
                     sx, sy = self.model_to_screen(cx, cy)
-                    self.create_line(sx, sy, sx + dx * 40, sy - dy * 40,
-                                     fill=COLORS["velocity"], arrow=tk.LAST)
+                    self.create_line(sx, sy, sx + dx * 40, sy - dy * 40, fill=COLORS["velocity"], arrow=tk.LAST)
             elif kind == "segments":
                 for (p1, p2, color, width) in data:
-                    a = self.model_to_screen(*p1)
+                    a = self.model_to_screen(*p1);
                     b = self.model_to_screen(*p2)
                     self.create_line(a[0], a[1], b[0], b[1], fill=color, width=width)
             elif kind == "polylines":
@@ -247,11 +233,11 @@ class SlopeCanvas(tk.Canvas):
                         self.create_line([c for p in sp for c in p], fill=color, width=width)
             elif kind == "bc":
                 for (p1, p2, color, label) in data:
-                    a = self.model_to_screen(*p1)
+                    a = self.model_to_screen(*p1);
                     b = self.model_to_screen(*p2)
                     self.create_line(a[0], a[1], b[0], b[1], fill=color, width=5)
-                    self.create_text((a[0] + b[0]) / 2, (a[1] + b[1]) / 2 - 12,
-                                     text=label, fill=color, font=("Arial", 8, "bold"))
+                    self.create_text((a[0] + b[0]) / 2, (a[1] + b[1]) / 2 - 12, text=label, fill=color,
+                                     font=("Arial", 8, "bold"))
             elif kind == "labels":
                 for (x, y, text, color) in data:
                     sx, sy = self.model_to_screen(x, y)
@@ -259,8 +245,7 @@ class SlopeCanvas(tk.Canvas):
 
     def _draw_slip(self, circles):
         calc = self.app.calculator
-        if calc is None:
-            return
+        if calc is None: return
         for idx, (fs, cx, cy, r) in enumerate(circles):
             color = COLORS["slip_circle"] if idx == 0 else COLORS["slip_other"]
             width = 3 if idx == 0 else 1
@@ -270,29 +255,23 @@ class SlopeCanvas(tk.Canvas):
             if idx == 0:
                 sx, sy = self.model_to_screen(cx, cy)
                 self.create_oval(sx - 3, sy - 3, sx + 3, sy + 3, fill=color, outline="")
-                self.create_text(sx + 8, sy, anchor=tk.W, fill=color,
-                                 text=f"FS={fs:.3f}", font=("Arial", 9, "bold"))
+                self.create_text(sx + 8, sy, anchor=tk.W, fill=color, text=f"FS={fs:.3f}", font=("Arial", 9, "bold"))
 
     def draw_custom_curve(self, curve_data, color="blue", width=2, dash=None):
-        """Список точек либо кортеж МКЭ (centers, vx, vy, speeds)."""
-        if curve_data is None:
-            return
+        if curve_data is None: return
         if isinstance(curve_data, tuple) and len(curve_data) == 4:
             self.overlay["vectors"] = curve_data
         else:
             self.overlay["curve"] = (list(curve_data), color, width, dash)
         self.redraw()
 
-    # -------------------------------------------------------- редактирование
     def snapshot(self, label=""):
         self.app.history.push(self.project.get_state(), label)
 
     def on_left_click(self, event):
-        if self.pan_start:
-            return
+        if self.pan_start: return
         mx, my = self.screen_to_model(event.x, event.y)
 
-        # режим назначения граничных условий (вкладка «Фильтрация»)
         if self.bc_mode:
             self.app.pick_boundary_segment(mx, my)
             return
@@ -302,6 +281,18 @@ class SlopeCanvas(tk.Canvas):
             self.app.current_layer_pts.append((mx, my))
             self.redraw()
             return
+
+        # Выбор и перетаскивание вершины слоя
+        sel_idx = self.app.sel_layer()
+        if sel_idx is not None and not self.app.water_mode:
+            layer = pr.layers[sel_idx]
+            for v_idx, (vx, vy) in enumerate(layer.polygon):
+                sx, sy = self.model_to_screen(vx, vy)
+                if math.hypot(sx - event.x, sy - event.y) < 8:
+                    self.snapshot("перемещение вершины слоя")
+                    self.drag_layer_idx = sel_idx
+                    self.drag_vertex_idx = v_idx
+                    return
 
         if not self.app.water_mode and len(pr.points) > 2:
             fx, fy = pr.points[0]
@@ -320,6 +311,18 @@ class SlopeCanvas(tk.Canvas):
                 else:
                     self.drag_idx = i
                 return
+
+        # Добавление вершины на ребро слоя (одинарный клик по ребру)
+        if sel_idx is not None and not self.app.water_mode:
+            layer = pr.layers[sel_idx]
+            n = len(layer.polygon)
+            for i in range(n):
+                p1, p2 = layer.polygon[i], layer.polygon[(i + 1) % n]
+                if distance_to_segment((mx, my), p1, p2) * self.scale < 8:
+                    self.snapshot("добавление вершины слоя")
+                    layer.polygon.insert(i + 1, (mx, my))
+                    self.redraw()
+                    return
 
         if not self.app.water_mode and len(pr.points) > 1:
             n = len(pr.points)
@@ -342,18 +345,27 @@ class SlopeCanvas(tk.Canvas):
         self.redraw()
 
     def on_double_click(self, event):
-        # Во время построения внутренней фигуры двойной щелчок — это
-        # обычное добавление вершины, а не открытие свойств существующего слоя.
-        if self.app.layer_mode:
-            return
+        if self.app.layer_mode: return
         mx, my = self.screen_to_model(event.x, event.y)
+
+        # Добавление вершины в ребро слоя (двойной клик)
+        sel_idx = self.app.sel_layer()
+        if sel_idx is not None:
+            layer = self.project.layers[sel_idx]
+            n = len(layer.polygon)
+            for i in range(n):
+                p1, p2 = layer.polygon[i], layer.polygon[(i + 1) % n]
+                if distance_to_segment((mx, my), p1, p2) * self.scale < 8:
+                    self.snapshot("добавление вершины слоя")
+                    layer.polygon.insert(i + 1, (mx, my))
+                    self.redraw()
+                    return
+
         idx = self.project.layers.hit_index((mx, my))
         if idx is not None:
             self.app.edit_layer_dialog(idx)
 
     def on_right_click(self, event):
-        # В режиме рисования правый щелчок отменяет последнюю вершину
-        # незавершённой внутренней фигуры, не затрагивая готовые контуры.
         if self.app.layer_mode:
             if self.app.current_layer_pts:
                 self.app.current_layer_pts.pop()
@@ -361,6 +373,20 @@ class SlopeCanvas(tk.Canvas):
             return
         mx, my = self.screen_to_model(event.x, event.y)
         pr = self.project
+
+        # Удаление вершины слоя
+        sel_idx = self.app.sel_layer()
+        if sel_idx is not None and not self.app.water_mode:
+            layer = pr.layers[sel_idx]
+            for v_idx, (vx, vy) in enumerate(layer.polygon):
+                sx, sy = self.model_to_screen(vx, vy)
+                if math.hypot(sx - event.x, sy - event.y) < 10:
+                    if len(layer.polygon) > 3:
+                        self.snapshot("удаление вершины слоя")
+                        del layer.polygon[v_idx]
+                        self.redraw()
+                    return
+
         for lst in (pr.water_points, pr.points):
             for i, (px, py) in enumerate(lst):
                 if math.hypot(px - mx, py - my) * self.scale < 10:
@@ -372,19 +398,27 @@ class SlopeCanvas(tk.Canvas):
                     return
 
     def on_left_drag(self, event):
-        if self.app.layer_mode:
-            return
-        if self.drag_idx is None and self.drag_water_idx is None:
-            return
+        if self.app.layer_mode: return
         mx, my = self.screen_to_model(event.x, event.y)
+
+        if self.drag_layer_idx is not None and self.drag_vertex_idx is not None:
+            layer = self.project.layers[self.drag_layer_idx]
+            layer.polygon[self.drag_vertex_idx] = (mx, my)
+            self.redraw()
+            return
+
         if self.drag_idx is not None:
             self.project.points[self.drag_idx] = (mx, my)
-        else:
+            self.redraw()
+        elif self.drag_water_idx is not None:
             self.project.water_points[self.drag_water_idx] = (mx, my)
-        self.redraw()
+            self.redraw()
 
     def on_release(self, event):
+        if self.drag_layer_idx is not None:
+            self.app.update_layer_list()
         self.drag_idx = self.drag_water_idx = None
+        self.drag_layer_idx = self.drag_vertex_idx = None
         self.pan_start = None
 
     def on_mouse_move(self, event):
@@ -433,13 +467,11 @@ class LayerDialog(tk.Toplevel):
         top = ttk.Frame(self, padding=8)
         top.pack(fill=tk.BOTH, expand=True)
 
-        # --- источник данных: справочник или лаборатория ---
         src = ttk.LabelFrame(top, text="Источник свойств", padding=5)
         src.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         self.use_preset_var = tk.BooleanVar(value=getattr(layer, "use_preset", False))
         ttk.Checkbutton(src, text="Брать из справочника (иначе — лабораторные данные)",
-                        variable=self.use_preset_var,
-                        command=self._toggle_entries).pack(anchor=tk.W)
+                        variable=self.use_preset_var, command=self._toggle_entries).pack(anchor=tk.W)
         row = ttk.Frame(src)
         row.pack(fill=tk.X, pady=3)
         ttk.Label(row, text="Грунт:").pack(side=tk.LEFT)
@@ -448,7 +480,6 @@ class LayerDialog(tk.Toplevel):
                      width=18, state="readonly").pack(side=tk.LEFT, padx=4)
         ttk.Button(row, text="Заполнить", command=self.apply_preset).pack(side=tk.LEFT)
 
-        # --- поля ---
         for r, (key, label, typ) in enumerate(self.FIELDS, start=1):
             ttk.Label(top, text=label).grid(row=r, column=0, sticky="w", pady=1)
             var = tk.StringVar(value=str(getattr(layer, key)))
@@ -470,19 +501,15 @@ class LayerDialog(tk.Toplevel):
         self._toggle_entries()
 
     def _toggle_entries(self):
-        """Справочник — поля только для чтения; лабораторные данные — редактируемые."""
-        if self.use_preset_var.get():
-            self.apply_preset()
+        if self.use_preset_var.get(): self.apply_preset()
         state = "disabled" if self.use_preset_var.get() else "normal"
-        for e in self._entries:
-            e.config(state=state)
+        for e in self._entries: e.config(state=state)
 
     def apply_preset(self):
         name = self.preset_var.get()
         p = SOIL_PRESETS.get(name, {})
         for key, (var, typ) in self.vars.items():
-            if key in p:
-                var.set(str(p[key]))
+            if key in p: var.set(str(p[key]))
         self.vars["name"][0].set(name)
 
     def on_ok(self):
@@ -512,7 +539,7 @@ class App:
         self.calculator = None
         self.last_result = None
         self.filt_result = None
-        self.custom_bc = []               # пользовательские ГУ на сегментах контура
+        self.custom_bc = []
 
         self.water_mode = False
         self.layer_mode = False
@@ -540,7 +567,6 @@ class App:
         self.root.bind_all("<F1>", lambda e: self.show_help())
         self.canvas.redraw()
 
-    # ------------------------------------------------------------- меню/статус
     def create_menu(self):
         mb = tk.Menu(self.root)
         self.root.config(menu=mb)
@@ -569,15 +595,14 @@ class App:
         v.add_command(label="Вписать в окно", command=lambda: self.active_canvas().fit_view())
         v.add_separator()
         for label in SCALE_PRESETS:
-            v.add_command(label=f"Масштаб {label}",
-                          command=lambda l=label: self.active_canvas().set_scale_preset(l))
+            v.add_command(label=f"Масштаб {label}", command=lambda l=label: self.active_canvas().set_scale_preset(l))
 
         h = tk.Menu(mb, tearoff=0)
         mb.add_cascade(label="Справка", menu=h)
         h.add_command(label="Инструкция\tF1", command=self.show_help)
         h.add_command(label="Методика расчёта фильтрации", command=self.show_method_info)
-        h.add_command(label="О программе", command=lambda: messagebox.showinfo(
-            "О программе", f"{APP_NAME} {APP_VERSION}\nДипломная работа, 09.03.02"))
+        h.add_command(label="О программе", command=lambda: messagebox.showinfo("О программе",
+                                                                               f"{APP_NAME} {APP_VERSION}\nДипломная работа, 09.03.02"))
 
     def create_statusbar(self):
         bar = ttk.Frame(self.root, relief=tk.SUNKEN)
@@ -604,7 +629,6 @@ class App:
         e.pack(fill=tk.X, pady=2)
         return e
 
-    # --------------------------------------------------------------- история
     def undo(self):
         st = self.history.undo(self.project.get_state())
         if st:
@@ -625,7 +649,6 @@ class App:
             c.redraw()
         self.redraw_filtration()
 
-    # ============================================================ ВКЛАДКА 1: FS
     def create_stability_tab(self):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="1. Устойчивость откоса")
@@ -637,88 +660,84 @@ class App:
         tools = ttk.LabelFrame(left, text="Инструменты", padding=5)
         tools.pack(fill=tk.X, pady=4)
         ttk.Button(tools, text="Очистить всё", command=self.clear_canvas).pack(fill=tk.X, pady=2)
-        ttk.Button(tools, text="РАССЧИТАТЬ УСТОЙЧИВОСТЬ (FS)",
-                   command=self.calculate_stability).pack(fill=tk.X, pady=(5, 7), ipady=7)
-        self.btn_water = ttk.Button(tools, text="Режим УГВ: выкл", command=self.toggle_water_mode)
+        ttk.Button(tools, text="РАССЧИТАТЬ УСТОЙЧИВОСТЬ (FS)", command=self.calculate_stability).pack(fill=tk.X,
+                                                                                                      pady=(5, 7),
+                                                                                                      ipady=7)
+
+        self.btn_water = ttk.Button(tools, text="Режим УГВ: ВЫКЛ", command=self.toggle_water_mode)
         self.btn_water.pack(fill=tk.X, pady=2)
+
         row = ttk.Frame(tools)
         row.pack(fill=tk.X, pady=2)
-        ttk.Button(row, text="Сброс масштаба",
-                   command=lambda: self.canvas.reset_scale()).pack(side=tk.LEFT, expand=True, fill=tk.X)
-        ttk.Button(row, text="Вписать чертёж",
-                   command=lambda: self.canvas.fit_view()).pack(side=tk.LEFT, expand=True, fill=tk.X)
+        ttk.Button(row, text="Сброс масштаба", command=lambda: self.canvas.reset_scale()).pack(side=tk.LEFT,
+                                                                                               expand=True, fill=tk.X)
+        ttk.Button(row, text="Вписать чертёж", command=lambda: self.canvas.fit_view()).pack(side=tk.LEFT, expand=True,
+                                                                                            fill=tk.X)
+
         sc = ttk.Frame(tools)
         sc.pack(fill=tk.X, pady=2)
         ttk.Label(sc, text="Масштаб:").pack(side=tk.LEFT)
-        self.scale_box = ttk.Combobox(sc, values=list(SCALE_PRESETS.keys()),
-                                      width=8, state="readonly")
+        self.scale_box = ttk.Combobox(sc, values=list(SCALE_PRESETS.keys()), width=8, state="readonly")
         self.scale_box.set("1:200")
         self.scale_box.pack(side=tk.LEFT, padx=4)
-        self.scale_box.bind("<<ComboboxSelected>>",
-                            lambda e: self.canvas.set_scale_preset(self.scale_box.get()))
+        self.scale_box.bind("<<ComboboxSelected>>", lambda e: self.canvas.set_scale_preset(self.scale_box.get()))
+
+        # НОВОЕ: Блок расчета перенесен наверх
+        calc = ttk.LabelFrame(left, text="Параметры расчёта", padding=5)
+        calc.pack(fill=tk.X, pady=4)
+
+        ttk.Label(calc, text="Метод:").pack(anchor=tk.W, pady=(0, 0))
+        self.method_var = tk.StringVar(value="bishop")
+        self.method_box = ttk.Combobox(calc, state="readonly", width=24,
+                                       values=[STABILITY_METHODS[m] for m in IMPLEMENTED_METHODS])
+        self.method_box.set(STABILITY_METHODS["bishop"])
+        self.method_box.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(calc, text="Число срезов:").pack(anchor=tk.W)
+        self.ent_slices = ttk.Entry(calc)
+        self.ent_slices.insert(0, "30")
+        self.ent_slices.pack(fill=tk.X, pady=(0, 6))
+
+        self.obj_type = tk.StringVar(value="permanent")
+        for key, label in OBJ_TYPE_LABELS.items():
+            ttk.Radiobutton(calc, text=label, variable=self.obj_type, value=key).pack(anchor=tk.W)
 
         soil = ttk.LabelFrame(left, text="Основной грунт", padding=5)
         soil.pack(fill=tk.X, pady=4)
         self.ent_gamma = self._field(soil, "γ, кН/м³", "19.0")
         self.ent_c = self._field(soil, "c, кПа", "15.0")
         self.ent_phi = self._field(soil, "φ, град", "18.0")
-        self.soil_color_box = tk.Label(soil, text="Суглинок", bg=self.soil_color,
-                                       font=("Arial", 9, "bold"))
+        self.soil_color_box = tk.Label(soil, text="Суглинок", bg=self.soil_color, font=("Arial", 9, "bold"))
         self.soil_color_box.pack(fill=tk.X, pady=4)
         self.ent_c.bind("<KeyRelease>", self.update_soil_color)
         self.ent_phi.bind("<KeyRelease>", self.update_soil_color)
         self.cap_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(soil, text="Учитывать капиллярные силы",
-                        variable=self.cap_var).pack(anchor=tk.W)
+        ttk.Checkbutton(soil, text="Учитывать капиллярные силы", variable=self.cap_var).pack(anchor=tk.W)
 
         lay = ttk.LabelFrame(left, text="Слои грунта", padding=5)
         lay.pack(fill=tk.X, pady=4)
-        ttk.Button(lay, text="Нарисовать внутреннюю фигуру / слой",
-                   command=self.start_layer_drawing).pack(fill=tk.X, pady=2)
-        ttk.Button(lay, text="Завершить фигуру",
-                   command=self.finish_layer_drawing).pack(fill=tk.X, pady=2)
+        ttk.Button(lay, text="Нарисовать слой", command=self.start_layer_drawing).pack(fill=tk.X, pady=2)
+        ttk.Button(lay, text="Завершить слой", command=self.finish_layer_drawing).pack(fill=tk.X, pady=2)
         self.layer_listbox = tk.Listbox(lay, height=4, font=("Arial", 9), exportselection=False)
         self.layer_listbox.pack(fill=tk.X, pady=4)
         self.layer_listbox.bind("<<ListboxSelect>>", self.on_layer_selected)
-        self.layer_listbox.bind("<Double-Button-1>",
-                                lambda e: self.edit_layer_dialog(self.sel_layer()))
-        ttk.Label(lay, text="Двойной щелчок по слою — свойства",
-                  foreground="#666666").pack(anchor=tk.W)
+        self.layer_listbox.bind("<Double-Button-1>", lambda e: self.edit_layer_dialog(self.sel_layer()))
+        ttk.Label(lay, text="ЛКМ двигать точки, ПКМ удалять", foreground="#666666", font=("Arial", 8)).pack(anchor=tk.W)
         self.layer_enabled_var = tk.BooleanVar(value=False)
-        self.layer_enabled_check = ttk.Checkbutton(
-            lay, text="Учитывать выбранный слой в расчёте",
-            variable=self.layer_enabled_var, command=self.apply_layer_enabled)
+        self.layer_enabled_check = ttk.Checkbutton(lay, text="Учитывать выбранный слой",
+                                                   variable=self.layer_enabled_var, command=self.apply_layer_enabled)
         self.layer_enabled_check.pack(anchor=tk.W, pady=3)
-        ttk.Button(lay, text="Удалить выбранный слой",
-                   command=self.delete_selected_layer).pack(fill=tk.X, pady=2)
+        ttk.Button(lay, text="Удалить выбранный слой", command=self.delete_selected_layer).pack(fill=tk.X, pady=2)
 
-        calc = ttk.LabelFrame(left, text="Расчёт", padding=5)
-        calc.pack(fill=tk.X, pady=4)
-        self.obj_type = tk.StringVar(value="permanent")
-        for key, label in OBJ_TYPE_LABELS.items():
-            ttk.Radiobutton(calc, text=label, variable=self.obj_type, value=key).pack(anchor=tk.W)
-        ttk.Label(calc, text="Метод:").pack(anchor=tk.W, pady=(6, 0))
-        self.method_var = tk.StringVar(value="bishop")
-        self.method_box = ttk.Combobox(calc, state="readonly", width=24,
-                                       values=[STABILITY_METHODS[m] for m in IMPLEMENTED_METHODS])
-        self.method_box.set(STABILITY_METHODS["bishop"])
-        self.method_box.pack(fill=tk.X)
-        ttk.Label(calc, text="Число срезов:").pack(anchor=tk.W, pady=(6, 0))
-        self.ent_slices = ttk.Entry(calc)
-        self.ent_slices.insert(0, "30")
-        self.ent_slices.pack(fill=tk.X)
         right = ttk.Frame(tab, width=250)
         right.pack(side=tk.RIGHT, fill=tk.Y, padx=5, pady=5)
         right.pack_propagate(False)
         ttk.Label(right, text="Результаты", font=("Arial", 12, "bold")).pack(pady=5)
-        self.result_fs = ttk.Label(right, text="FS = --", font=("Arial", 26, "bold"),
-                                   foreground="gray")
+        self.result_fs = ttk.Label(right, text="FS = --", font=("Arial", 26, "bold"), foreground="gray")
         self.result_fs.pack(pady=8)
-        self.result_status = ttk.Label(right, text="Нет данных", font=("Arial", 11),
-                                       justify=tk.CENTER)
+        self.result_status = ttk.Label(right, text="Нет данных", font=("Arial", 11), justify=tk.CENTER)
         self.result_status.pack()
-        self.calc_info = ttk.Label(right, text="", font=("Arial", 9),
-                                   foreground="gray", justify=tk.CENTER)
+        self.calc_info = ttk.Label(right, text="", font=("Arial", 9), foreground="gray", justify=tk.CENTER)
         self.calc_info.pack(pady=8)
         ttk.Button(right, text="Отчёт (.txt)", command=self.save_report).pack(fill=tk.X, pady=3)
         ttk.Button(right, text="Таблица срезов (.csv)", command=self.export_csv).pack(fill=tk.X, pady=3)
@@ -726,7 +745,6 @@ class App:
         self.canvas = SlopeCanvas(tab, self, editable=True)
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
 
-    # ==================================================== ВКЛАДКА 2: ФИЛЬТРАЦИЯ
     def create_filtration_tab(self):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="2. Фильтрация")
@@ -735,25 +753,19 @@ class App:
         left.pack(side=tk.LEFT, fill=tk.Y, padx=5, pady=5)
         left.pack_propagate(False)
 
-        ttk.Button(left, text="Скопировать контур",
-                   command=self.copy_slope_geo).pack(fill=tk.X, pady=3)
-        ttk.Button(left, text="Выровнять границы",
-                   command=self.straighten_boundaries).pack(fill=tk.X, pady=3)
+        ttk.Button(left, text="Скопировать контур", command=self.copy_slope_geo).pack(fill=tk.X, pady=3)
+        ttk.Button(left, text="Выровнять границы", command=self.straighten_boundaries).pack(fill=tk.X, pady=3)
 
         box = ttk.LabelFrame(left, text="Граничные условия", padding=5)
         box.pack(fill=tk.X, pady=4)
-        ttk.Label(box, text="Низ — непроницаемый (всегда)",
-                  foreground="#555555").pack(anchor=tk.W)
+        ttk.Label(box, text="Низ — непроницаемый (всегда)", foreground="#555555").pack(anchor=tk.W)
         self.ent_left_head = self._field(box, "Напор слева, м ОТ НИЗА (пусто=УГВ)", "7.5")
         self.ent_right_head = self._field(box, "Напор справа, м ОТ НИЗА (пусто=нет)", "")
         self.right_perm = tk.BooleanVar(value=False)
-        ttk.Checkbutton(box, text="Правая грань проницаема (высачивание)",
-                        variable=self.right_perm).pack(anchor=tk.W)
-        self.btn_bc = ttk.Button(box, text="Границы на контуре: выкл",
-                                 command=self.toggle_bc_mode)
+        ttk.Checkbutton(box, text="Правая грань проницаема (высачивание)", variable=self.right_perm).pack(anchor=tk.W)
+        self.btn_bc = ttk.Button(box, text="Границы на контуре: выкл", command=self.toggle_bc_mode)
         self.btn_bc.pack(fill=tk.X, pady=3)
-        ttk.Button(box, text="Очистить ГУ контура",
-                   command=self.clear_custom_bc).pack(fill=tk.X)
+        ttk.Button(box, text="Очистить ГУ контура", command=self.clear_custom_bc).pack(fill=tk.X)
 
         mesh = ttk.LabelFrame(left, text="Сетка и итерации", padding=5)
         mesh.pack(fill=tk.X, pady=4)
@@ -761,8 +773,7 @@ class App:
         self.ent_eps1 = self._field(mesh, "ε₁ по кривой депрессии, м", "0.02")
         self.ent_maxit = self._field(mesh, "Макс. итераций", "40")
         self.dep_iter = tk.BooleanVar(value=True)
-        ttk.Checkbutton(mesh, text="Уточнять кривую депрессии итерационно",
-                        variable=self.dep_iter).pack(anchor=tk.W)
+        ttk.Checkbutton(mesh, text="Уточнять кривую депрессии итерационно", variable=self.dep_iter).pack(anchor=tk.W)
 
         vis = ttk.LabelFrame(left, text="Гидродинамическая сетка", padding=5)
         vis.pack(fill=tk.X, pady=4)
@@ -776,44 +787,38 @@ class App:
                           (self.show_sl, "Линии тока"),
                           (self.show_vec, "Векторы скоростей"),
                           (self.show_lbl, "Подписи напоров")):
-            ttk.Checkbutton(vis, text=text, variable=var,
-                            command=self.redraw_filtration).pack(anchor=tk.W)
+            ttk.Checkbutton(vis, text=text, variable=var, command=self.redraw_filtration).pack(anchor=tk.W)
 
-        ttk.Button(left, text="РАССЧИТАТЬ ФИЛЬТРАЦИЮ",
-                   command=self.calculate_filtration).pack(fill=tk.X, pady=8, ipady=8)
+        ttk.Button(left, text="РАССЧИТАТЬ ФИЛЬТРАЦИЮ", command=self.calculate_filtration).pack(fill=tk.X, pady=8,
+                                                                                               ipady=8)
         row = ttk.Frame(left)
         row.pack(fill=tk.X)
-        ttk.Button(row, text="Расходы (.csv)",
-                   command=self.export_discharge_csv).pack(side=tk.LEFT, expand=True, fill=tk.X)
-        ttk.Button(row, text="Методика",
-                   command=self.show_method_info).pack(side=tk.LEFT, expand=True, fill=tk.X)
+        ttk.Button(row, text="Расходы (.csv)", command=self.export_discharge_csv).pack(side=tk.LEFT, expand=True,
+                                                                                       fill=tk.X)
+        ttk.Button(row, text="Методика", command=self.show_method_info).pack(side=tk.LEFT, expand=True, fill=tk.X)
         self.filt_info = ttk.Label(left, text="", justify=tk.LEFT, font=("Arial", 9))
         self.filt_info.pack(fill=tk.X, pady=4)
 
         self.filt_canvas = SlopeCanvas(tab, self, editable=True)
         self.filt_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
 
-    # ================================================== ВКЛАДКА 3: ПРОМЕРЗАНИЕ
     def create_thermal_tab(self):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="3. Промерзание/Оттаивание")
         left = ttk.Frame(tab, width=250)
         left.pack(side=tk.LEFT, fill=tk.Y, padx=5, pady=5)
         left.pack_propagate(False)
-        ttk.Button(left, text="Скопировать контур",
-                   command=self.copy_slope_geo).pack(fill=tk.X, pady=4)
+        ttk.Button(left, text="Скопировать контур", command=self.copy_slope_geo).pack(fill=tk.X, pady=4)
         self.ent_t_air = self._field(left, "Температура воздуха, °C", "-20")
         self.ent_days = self._field(left, "Длительность, суток", "30")
         self.ent_t_init = self._field(left, "Начальная температура грунта, °C", "5")
         self.ent_dx = self._field(left, "Шаг сетки, м", "0.5")
-        ttk.Button(left, text="РАССЧИТАТЬ",
-                   command=self.calculate_thermal).pack(fill=tk.X, pady=10, ipady=8)
+        ttk.Button(left, text="РАССЧИТАТЬ", command=self.calculate_thermal).pack(fill=tk.X, pady=10, ipady=8)
         self.therm_info = ttk.Label(left, text="", justify=tk.LEFT, font=("Arial", 9))
         self.therm_info.pack(fill=tk.X, pady=4)
         self.therm_canvas = SlopeCanvas(tab, self, editable=False)
         self.therm_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
 
-    # ------------------------------------------------------------- слои (GUI)
     def sel_layer(self):
         s = self.layer_listbox.curselection()
         return s[0] if s else None
@@ -855,8 +860,7 @@ class App:
             messagebox.showwarning("Слой", "Для внутренней фигуры нужно минимум 3 вершины.")
             return
         self.history.push(self.project.get_state(), "добавление слоя")
-        layer = SoilLayer.from_preset(self.current_layer_preset,
-                                      self.current_layer_pts.copy(),
+        layer = SoilLayer.from_preset(self.current_layer_preset, self.current_layer_pts.copy(),
                                       number=len(self.project.layers) + 1)
         self.project.layers.add(layer)
         self.current_layer_pts = []
@@ -873,8 +877,7 @@ class App:
         for l in self.project.layers:
             mark = "☑" if l.enabled else "☐"
             src = "спр" if getattr(l, "use_preset", False) else "лаб"
-            self.layer_listbox.insert(tk.END, f"{mark} {l.number}. {l.name} "
-                                              f"[{src}] k_x={l.k_x:g}, k_z={l.k_z:g}")
+            self.layer_listbox.insert(tk.END, f"{mark} {l.number}. {l.name} [{src}] k_x={l.k_x:g}, k_z={l.k_z:g}")
         if select_idx is not None and 0 <= select_idx < len(self.project.layers):
             self.layer_listbox.selection_set(select_idx)
             self.layer_listbox.activate(select_idx)
@@ -882,6 +885,7 @@ class App:
 
     def on_layer_selected(self, event=None):
         self.sync_layer_enabled_control()
+        self.canvas.redraw()  # Перерисовать, чтобы показать вершины
 
     def sync_layer_enabled_control(self):
         idx = self.sel_layer()
@@ -894,12 +898,10 @@ class App:
 
     def apply_layer_enabled(self):
         idx = self.sel_layer()
-        if idx is None:
-            return
+        if idx is None: return
         layer = self.project.layers[idx]
         new_value = bool(self.layer_enabled_var.get())
-        if layer.enabled == new_value:
-            return
+        if layer.enabled == new_value: return
         self.history.push(self.project.get_state(), "изменение активности слоя")
         layer.enabled = new_value
         self.update_layer_list(select_idx=idx)
@@ -907,8 +909,7 @@ class App:
         self.redraw_filtration()
 
     def edit_layer_dialog(self, idx):
-        if idx is None:
-            return
+        if idx is None: return
         layer = self.project.layers[idx]
         dlg = LayerDialog(self.root, layer)
         self.root.wait_window(dlg)
@@ -920,19 +921,9 @@ class App:
             self.canvas.redraw()
             self.redraw_filtration()
 
-    def toggle_layer(self):
-        # Совместимость со старыми командами: переключаем выбранный слой.
-        idx = self.sel_layer()
-        if idx is None:
-            messagebox.showinfo("Слои", "Сначала выберите слой в списке.")
-            return
-        self.layer_enabled_var.set(not self.project.layers[idx].enabled)
-        self.apply_layer_enabled()
-
     def delete_selected_layer(self):
         idx = self.sel_layer()
-        if idx is None:
-            return
+        if idx is None: return
         self.history.push(self.project.get_state(), "удаление слоя")
         self.project.layers.remove(idx)
         self.update_layer_list(select_idx=min(idx, len(self.project.layers) - 1))
@@ -949,7 +940,6 @@ class App:
         self.soil_color_box.config(text=f"Основной: {name}", bg=self.soil_color)
         self.canvas.redraw()
 
-    # ------------------------------------------------------------------ прочее
     def toggle_water_mode(self):
         self.water_mode = not self.water_mode
         self.layer_mode = False
@@ -957,8 +947,7 @@ class App:
         self.status_obj.set("Объект: " + ("УГВ" if self.water_mode else "контур"))
 
     def clear_canvas(self):
-        if not messagebox.askyesno("Очистить", "Удалить контур, слои и УГВ?"):
-            return
+        if not messagebox.askyesno("Очистить", "Удалить контур, слои и УГВ?"): return
         self.history.push(self.project.get_state(), "очистка")
         self.project.points = []
         self.project.water_points = []
@@ -1016,17 +1005,13 @@ class App:
         else:
             target.redraw()
 
-    # ------------------------------------------- граничные условия на контуре
     def toggle_bc_mode(self):
         self.filt_canvas.bc_mode = not self.filt_canvas.bc_mode
-        self.btn_bc.config(
-            text=f"Границы на контуре: {'ВКЛ' if self.filt_canvas.bc_mode else 'выкл'}")
+        self.btn_bc.config(text=f"Границы на контуре: {'ВКЛ' if self.filt_canvas.bc_mode else 'выкл'}")
         self.status_obj.set("Объект: " + ("граничные условия" if self.filt_canvas.bc_mode else "контур"))
         if self.filt_canvas.bc_mode:
             messagebox.showinfo("Граничные условия",
-                                "Кликайте по сегменту контура на холсте фильтрации,\n"
-                                "чтобы назначить тип граничного условия.\n\n"
-                                "Напор задаётся в метрах ОТ НИЖНЕЙ границы.")
+                                "Кликайте по сегменту контура на холсте фильтрации,\nчтобы назначить тип граничного условия.\n\nНапор задаётся в метрах ОТ НИЖНЕЙ границы.")
 
     def clear_custom_bc(self):
         self.custom_bc = []
@@ -1034,8 +1019,7 @@ class App:
 
     def pick_boundary_segment(self, mx, my):
         pts = self.project.points
-        if len(pts) < 3:
-            return
+        if len(pts) < 3: return
         best, best_d = None, 1e9
         n = len(pts)
         for i in range(n):
@@ -1043,15 +1027,15 @@ class App:
             d = distance_to_segment((mx, my), p1, p2)
             if d < best_d:
                 best_d, best = d, (p1, p2)
-        if best is None or best_d * self.filt_canvas.scale > 20:
-            return
+        if best is None or best_d * self.filt_canvas.scale > 20: return
 
         dlg = tk.Toplevel(self.root)
         dlg.title("Граничное условие на сегменте")
         dlg.transient(self.root)
         dlg.grab_set()
-        ttk.Label(dlg, text=f"Сегмент: ({best[0][0]:.2f}; {best[0][1]:.2f}) → "
-                            f"({best[1][0]:.2f}; {best[1][1]:.2f})").pack(padx=10, pady=6)
+        ttk.Label(dlg,
+                  text=f"Сегмент: ({best[0][0]:.2f}; {best[0][1]:.2f}) → ({best[1][0]:.2f}; {best[1][1]:.2f})").pack(
+            padx=10, pady=6)
         kind = tk.StringVar(value="head")
         for k, label in BC_TYPES.items():
             ttk.Radiobutton(dlg, text=label, variable=kind, value=k).pack(anchor=tk.W, padx=14)
@@ -1069,19 +1053,16 @@ class App:
                 v = 0.0
             self.custom_bc = [bc for bc in self.custom_bc if bc.segment != best]
             if kind.get() != "impermeable":
-                self.custom_bc.append(BoundaryCondition(kind=kind.get(), value=v,
-                                                        segment=best,
-                                                        label=BC_TYPES[kind.get()]))
+                self.custom_bc.append(
+                    BoundaryCondition(kind=kind.get(), value=v, segment=best, label=BC_TYPES[kind.get()]))
             dlg.destroy()
             self.redraw_filtration()
 
         ttk.Button(dlg, text="Назначить", command=ok).pack(pady=8)
 
     def straighten_boundaries(self):
-        """«Граница всегда ровная»: боковые грани строго вертикальны."""
         pts = self.project.points
-        if len(pts) < 3:
-            return
+        if len(pts) < 3: return
         xs = [p[0] for p in pts]
         xmin, xmax = min(xs), max(xs)
         tol = (xmax - xmin) * 0.03
@@ -1095,10 +1076,10 @@ class App:
             else:
                 new.append((x, y))
         self.project.points = new
-        self.custom_bc = []          # сегменты сместились — сбрасываем привязку ГУ
+        self.custom_bc = []
         self.refresh_all()
-        messagebox.showinfo("Готово", "Боковые грани выровнены по вертикали.\n"
-                                      "ГУ на сегментах контура сброшены — назначьте заново.")
+        messagebox.showinfo("Готово",
+                            "Боковые грани выровнены по вертикали.\nГУ на сегментах контура сброшены — назначьте заново.")
 
     def show_method_info(self):
         win = tk.Toplevel(self.root)
@@ -1110,14 +1091,12 @@ class App:
         txt.config(state=tk.DISABLED)
         ttk.Button(win, text="Закрыть", command=win.destroy).pack(pady=6)
 
-    # ------------------------------------------------------------- расчёты
     def calculate_stability(self):
         if len(self.project.points) < 3:
             messagebox.showwarning("Внимание", "Нарисуйте контур откоса (≥3 точки).")
             return
         soil = self.read_soil()
-        if soil is None:
-            return
+        if soil is None: return
         self.project.soil = soil
         self.project.obj_type = self.obj_type.get()
         self.project.is_closed = True
@@ -1125,6 +1104,13 @@ class App:
             n = max(5, int(self.ent_slices.get()))
         except ValueError:
             n = 30
+
+        method_label = self.method_box.get()
+        method_key = "bishop"
+        for k, v in STABILITY_METHODS.items():
+            if v == method_label:
+                method_key = k
+                break
 
         self.calculator = SlopeCalculator(
             self.project.points, self.project.water_points,
@@ -1134,31 +1120,27 @@ class App:
         self.root.config(cursor="watch")
         self.root.update()
         try:
-            results = self.calculator.search_critical("bishop", n_slices=n)
+            results = self.calculator.search_critical(method_key, n_slices=n)
         finally:
             self.root.config(cursor="")
 
         if not results:
-            messagebox.showinfo("Результат",
-                                "Не найдено корректных поверхностей скольжения.\n"
-                                "Проверьте форму контура.")
+            messagebox.showinfo("Результат", "Не найдено корректных поверхностей скольжения.\nПроверьте форму контура.")
             return
         best = results[0]
         self.last_result = best
         req = best.required_fs
         color = "green" if best.stable else "red"
         self.result_fs.config(text=f"FS = {best.fs:.3f}", foreground=color)
-        self.result_status.config(
-            text=("УСТОЙЧИВО" if best.stable else "НЕ УСТОЙЧИВО") + f"\n(требуется ≥ {req})",
-            foreground=color)
-        self.calc_info.config(text=f"Метод: Бишоп (упрощ.)\n"
+        self.result_status.config(text=("УСТОЙЧИВО" if best.stable else "НЕ УСТОЙЧИВО") + f"\n(требуется ≥ {req})",
+                                  foreground=color)
+        self.calc_info.config(text=f"Метод: {STABILITY_METHODS[method_key]}\n"
                                    f"Центр: ({best.cx:.2f}; {best.cy:.2f})\n"
                                    f"R = {best.r:.2f} м\n"
                                    f"Срезов: {len(best.slices)}, итераций: {best.iterations}")
         self.canvas.overlay["slip"] = [(r.fs, r.cx, r.cy, r.r) for r in results]
         self.canvas.redraw()
-        self.project.results["stability"] = {"fs": best.fs, "required": req,
-                                             "cx": best.cx, "cy": best.cy, "r": best.r}
+        self.project.results["stability"] = {"fs": best.fs, "required": req, "cx": best.cx, "cy": best.cy, "r": best.r}
 
     def calculate_filtration(self):
         if len(self.project.points) < 3:
@@ -1177,16 +1159,14 @@ class App:
             bc[key] = float(t) if t else None
 
         settings = dict(FILTRATION_SOLVER_SETTINGS)
-        settings.update({"points_per_meter": ppm, "eps_curve": eps1,
-                         "max_iter": maxit, "depression_iterations": self.dep_iter.get()})
+        settings.update({"points_per_meter": ppm, "eps_curve": eps1, "max_iter": maxit,
+                         "depression_iterations": self.dep_iter.get()})
 
-        # сохраняем ГУ в проект
         self.project.filtration_bc = dict(bc)
         self.project.filtration_bc["custom"] = [b.to_dict() for b in self.custom_bc]
 
         self.copy_slope_geo()
-        calc = FiltrationCalculator(self.project.points, self.project.layers,
-                                    points_per_meter=ppm, settings=settings)
+        calc = FiltrationCalculator(self.project.points, self.project.layers, points_per_meter=ppm, settings=settings)
         self.root.config(cursor="watch")
         self.root.update()
         try:
@@ -1194,10 +1174,8 @@ class App:
                              custom_bc=[b.to_dict() for b in self.custom_bc])
         except TypeError:
             self.root.config(cursor="")
-            messagebox.showerror(
-                "Версия модуля",
-                "filtration.py устарел: нет поддержки settings/custom_bc.\n"
-                "Замените файл версией этапа 2.")
+            messagebox.showerror("Версия модуля",
+                                 "filtration.py устарел: нет поддержки settings/custom_bc.\nЗамените файл версией этапа 2.")
             return
         finally:
             self.root.config(cursor="")
@@ -1207,8 +1185,7 @@ class App:
             return
         if not hasattr(res, "discharge"):
             messagebox.showerror("Версия модуля",
-                                 "filtration.py вернул результат старого формата.\n"
-                                 "Замените файл версией этапа 2.")
+                                 "filtration.py вернул результат старого формата.\nЗамените файл версией этапа 2.")
             return
 
         self.filt_result = res
@@ -1224,8 +1201,7 @@ class App:
                  f"Невязка = {d.get('imbalance', 0):.2g}")
         self.redraw_filtration()
         self.project.results["filtration"] = {"Q_in": d.get("left"), "Q_out": d.get("right"),
-                                              "iterations": res.iterations,
-                                              "converged": res.converged}
+                                              "iterations": res.iterations, "converged": res.converged}
         if res.warnings:
             messagebox.showwarning("Замечания расчёта", "\n".join(res.warnings))
 
@@ -1233,18 +1209,14 @@ class App:
         c = self.filt_canvas
         c.overlay.clear()
 
-        # ГУ на контуре показываем всегда
         bc_vis = []
         for b in self.custom_bc:
-            if not b.segment:
-                continue
-            color = {"head": COLORS["bc_head"],
-                     "seepage": COLORS["bc_seepage"],
-                     "water_level": COLORS["water"]}.get(b.kind, COLORS["bc_impermeable"])
+            if not b.segment: continue
+            color = {"head": COLORS["bc_head"], "seepage": COLORS["bc_seepage"], "water_level": COLORS["water"]}.get(
+                b.kind, COLORS["bc_impermeable"])
             label = f"H={b.value:g} м" if b.kind == "head" else b.kind
             bc_vis.append((b.segment[0], b.segment[1], color, label))
-        if bc_vis:
-            c.overlay["bc"] = bc_vis
+        if bc_vis: c.overlay["bc"] = bc_vis
 
         res = self.filt_result
         if res is not None and hasattr(res, "equipotentials"):
@@ -1252,26 +1224,18 @@ class App:
             if self.show_eq.get():
                 segs, labels = [], []
                 for lev, sl in res.equipotentials:
-                    for p1, p2, _ in sl:
-                        segs.append((p1, p2, COLORS["equipotential"], 1))
+                    for p1, p2, _ in sl: segs.append((p1, p2, COLORS["equipotential"], 1))
                     if self.show_lbl.get() and sl:
                         p1, p2, _ = sl[len(sl) // 2]
-                        labels.append(((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2,
-                                       f"{lev:.1f}", COLORS["equipotential"]))
-                if segs:
-                    c.overlay["segments"] = segs
-                if labels:
-                    c.overlay["labels"] = labels
-            if self.show_sl.get():
-                polylines.extend((l, COLORS["streamline"], 2) for l in res.streamlines)
-            if self.show_vec.get():
-                c.overlay["vectors"] = res.vectors_for_canvas()
-            if self.show_dep.get() and res.depression:
-                c.overlay["curve"] = (res.depression, COLORS["depression"], 3, None)
-            if res.seepage_segments:
-                polylines.extend((s, COLORS["seepage_zone"], 5) for s in res.seepage_segments)
-            if polylines:
-                c.overlay["polylines"] = polylines
+                        labels.append(((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2, f"{lev:.1f}", COLORS["equipotential"]))
+                if segs: c.overlay["segments"] = segs
+                if labels: c.overlay["labels"] = labels
+            if self.show_sl.get(): polylines.extend((l, COLORS["streamline"], 2) for l in res.streamlines)
+            if self.show_vec.get(): c.overlay["vectors"] = res.vectors_for_canvas()
+            if self.show_dep.get() and res.depression: c.overlay["curve"] = (res.depression, COLORS["depression"], 3,
+                                                                             None)
+            if res.seepage_segments: polylines.extend((s, COLORS["seepage_zone"], 5) for s in res.seepage_segments)
+            if polylines: c.overlay["polylines"] = polylines
         c.redraw()
 
     def calculate_thermal(self):
@@ -1297,26 +1261,21 @@ class App:
             self.root.config(cursor="")
         if curve:
             depth = calc.max_freeze_depth(curve)
-            self.therm_info.config(text=f"Глубина промерзания ≈ {depth:.2f} м\n"
-                                        f"Точек границы: {len(curve)}")
+            self.therm_info.config(text=f"Глубина промерзания ≈ {depth:.2f} м\nТочек границы: {len(curve)}")
             self.therm_canvas.overlay["curve"] = (curve, COLORS["freeze"], 4, None)
             self.therm_canvas.redraw()
             self.project.results["thermal"] = {"max_depth": depth}
         else:
             self.therm_info.config(text="Граница фазового перехода не найдена.")
 
-    # ------------------------------------------------------------- проекты/IO
     def new_project(self):
-        if not messagebox.askyesno("Новый проект",
-                                   "Все несохранённые данные будут потеряны. Продолжить?"):
-            return
+        if not messagebox.askyesno("Новый проект", "Все несохранённые данные будут потеряны. Продолжить?"): return
         self.project = Project()
         self.history.clear()
         self.custom_bc = []
         self.filt_result = None
         self.last_result = None
-        for c in (self.canvas, self.filt_canvas, self.therm_canvas):
-            c.overlay.clear()
+        for c in (self.canvas, self.filt_canvas, self.therm_canvas): c.overlay.clear()
         self.refresh_all()
         self.result_fs.config(text="FS = --", foreground="gray")
         self.result_status.config(text="Нет данных", foreground="black")
@@ -1327,8 +1286,7 @@ class App:
     def save_project(self):
         self.project.filtration_bc = dict(self.project.filtration_bc or {})
         self.project.filtration_bc["custom"] = [b.to_dict() for b in self.custom_bc]
-        if not self.project.path:
-            return self.save_project_as()
+        if not self.project.path: return self.save_project_as()
         try:
             self.project.save()
             messagebox.showinfo("Сохранено", f"Проект сохранён:\n{self.project.path}")
@@ -1336,10 +1294,8 @@ class App:
             messagebox.showerror("Ошибка", str(exc))
 
     def save_project_as(self):
-        path = filedialog.asksaveasfilename(defaultextension=".json",
-                                            filetypes=[("Проект Gravey", "*.json")])
-        if not path:
-            return
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Проект Gravey", "*.json")])
+        if not path: return
         try:
             self.project.save(path)
             self.root.title(f"{APP_NAME} — {self.project.name}")
@@ -1349,15 +1305,13 @@ class App:
 
     def load_project(self):
         path = filedialog.askopenfilename(filetypes=[("Проект Gravey", "*.json")])
-        if not path:
-            return
+        if not path: return
         try:
             self.project = Project.load(path)
             self.history.clear()
             self.filt_result = None
             self.last_result = None
-            for c in (self.canvas, self.filt_canvas, self.therm_canvas):
-                c.overlay.clear()
+            for c in (self.canvas, self.filt_canvas, self.therm_canvas): c.overlay.clear()
             self.refresh_all()
             self.canvas.fit_view()
             self.root.title(f"{APP_NAME} — {self.project.name}")
@@ -1368,10 +1322,8 @@ class App:
         if not self.last_result:
             messagebox.showwarning("Внимание", "Сначала выполните расчёт FS.")
             return
-        path = filedialog.asksaveasfilename(defaultextension=".txt",
-                                            filetypes=[("Текстовый отчёт", "*.txt")])
-        if not path:
-            return
+        path = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Текстовый отчёт", "*.txt")])
+        if not path: return
         r = self.last_result
         head, rows = self.calculator.slices_table(r)
         with open(path, "w", encoding="utf-8") as f:
@@ -1379,44 +1331,38 @@ class App:
             f.write("=" * 60 + "\n")
             f.write(f"Проект: {self.project.name}\n")
             f.write(f"Тип объекта: {OBJ_TYPE_LABELS.get(self.project.obj_type, '')}\n")
-            f.write(f"Метод: {STABILITY_METHODS['bishop']}\n")
+            f.write(f"Метод: {self.method_box.get()}\n")
             f.write(f"FS = {r.fs:.3f}   (требуется ≥ {r.required_fs})\n")
             f.write(f"Статус: {'УСТОЙЧИВО' if r.stable else 'НЕ УСТОЙЧИВО'}\n")
             f.write(f"Центр дуги: ({r.cx:.3f}; {r.cy:.3f}), R = {r.r:.3f} м\n")
-            f.write(f"Основной грунт: γ={self.project.soil['gamma']}, "
-                    f"c={self.project.soil['c']}, φ={self.project.soil['phi']}\n")
+            f.write(
+                f"Основной грунт: γ={self.project.soil['gamma']}, c={self.project.soil['c']}, φ={self.project.soil['phi']}\n")
             f.write("\nСЛОИ:\n")
             for l in self.project.layers:
-                f.write(f"  {l.number}. {l.name}: γ={l.gamma}, c={l.c}, φ={l.phi}, "
-                        f"k_x={l.k_x}, k_z={l.k_z}, α={l.anisotropy_angle}, "
-                        f"h_cap={l.h_cap}, {'вкл' if l.enabled else 'выкл'}\n")
+                f.write(
+                    f"  {l.number}. {l.name}: γ={l.gamma}, c={l.c}, φ={l.phi}, k_x={l.k_x}, k_z={l.k_z}, α={l.anisotropy_angle}, h_cap={l.h_cap}, {'вкл' if l.enabled else 'выкл'}\n")
             f.write("\nТАБЛИЦА СРЕЗОВ:\n")
             f.write(" | ".join(head) + "\n")
-            for row in rows:
-                f.write(" | ".join(str(v) for v in row) + "\n")
+            for row in rows: f.write(" | ".join(str(v) for v in row) + "\n")
             if self.filt_result is not None and hasattr(self.filt_result, "discharge"):
                 d = self.filt_result.discharge
                 f.write("\nФИЛЬТРАЦИЯ:\n")
-                f.write(f"  Итераций: {self.filt_result.iterations}, "
-                        f"невязка кривой: {self.filt_result.curve_residual:.4f} м, "
-                        f"сходимость: {'да' if self.filt_result.converged else 'нет'}\n")
-                f.write(f"  Q вход={d.get('left', 0):.6g}, Q выход={d.get('right', 0):.6g}, "
-                        f"Q низ={d.get('bottom', 0):.3g}, невязка={d.get('imbalance', 0):.3g} м²/сут\n")
+                f.write(
+                    f"  Итераций: {self.filt_result.iterations}, невязка кривой: {self.filt_result.curve_residual:.4f} м, сходимость: {'да' if self.filt_result.converged else 'нет'}\n")
+                f.write(
+                    f"  Q вход={d.get('left', 0):.6g}, Q выход={d.get('right', 0):.6g}, Q низ={d.get('bottom', 0):.3g}, невязка={d.get('imbalance', 0):.3g} м²/сут\n")
         messagebox.showinfo("Готово", "Отчёт сохранён.")
 
     def export_csv(self):
         if not self.last_result:
             messagebox.showwarning("Внимание", "Сначала выполните расчёт FS.")
             return
-        path = filedialog.asksaveasfilename(defaultextension=".csv",
-                                            filetypes=[("CSV", "*.csv")])
-        if not path:
-            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path: return
         head, rows = self.calculator.slices_table(self.last_result)
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f, delimiter=";")
-            w.writerow([f"FS={self.last_result.fs:.4f}",
-                        f"требуется>={self.last_result.required_fs}"])
+            w.writerow([f"FS={self.last_result.fs:.4f}", f"требуется>={self.last_result.required_fs}"])
             w.writerow(head)
             w.writerows(rows)
         messagebox.showinfo("Готово", "Таблица срезов сохранена (CSV).")
@@ -1425,30 +1371,24 @@ class App:
         if self.filt_result is None or not hasattr(self.filt_result, "point_discharges"):
             messagebox.showwarning("Внимание", "Сначала выполните расчёт фильтрации.")
             return
-        path = filedialog.asksaveasfilename(defaultextension=".csv",
-                                            filetypes=[("CSV", "*.csv")])
-        if not path:
-            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path: return
         r = self.filt_result
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f, delimiter=";")
             w.writerow(["РАСХОДЫ ЧЕРЕЗ ГРАНИЦЫ, м²/сут на 1 м длины"])
-            for k, title in (("left", "Вход (левая)"), ("right", "Выход (правая)"),
-                             ("bottom", "Низ (должен быть ≈0)"), ("top", "Верх"),
-                             ("imbalance", "Невязка баланса")):
+            for k, title in (("left", "Вход (левая)"), ("right", "Выход (правая)"), ("bottom", "Низ (должен быть ≈0)"),
+                             ("top", "Верх"), ("imbalance", "Невязка баланса")):
                 w.writerow([title, f"{r.discharge.get(k, 0):.6g}"])
             w.writerow([])
-            w.writerow(["Итераций", r.iterations,
-                        "Невязка кривой, м", f"{r.curve_residual:.6g}",
-                        "Сходимость", "да" if r.converged else "нет"])
+            w.writerow(["Итераций", r.iterations, "Невязка кривой, м", f"{r.curve_residual:.6g}", "Сходимость",
+                        "да" if r.converged else "нет"])
             w.writerow([])
             w.writerow(["РАСХОД В ТОЧКАХ (закон Дарси)"])
-            w.writerow(["x, м", "y, м", "H, м", "vx, м/сут", "vy, м/сут",
-                        "|v|, м/сут", "k_xx", "k_zz"])
+            w.writerow(["x, м", "y, м", "H, м", "vx, м/сут", "vy, м/сут", "|v|, м/сут", "k_xx", "k_zz"])
             for p in r.point_discharges:
-                w.writerow([f"{p['x']:.3f}", f"{p['y']:.3f}", f"{p['H']:.3f}",
-                            f"{p['vx']:.6g}", f"{p['vy']:.6g}", f"{p['v']:.6g}",
-                            f"{p['k_x']:.6g}", f"{p['k_z']:.6g}"])
+                w.writerow([f"{p['x']:.3f}", f"{p['y']:.3f}", f"{p['H']:.3f}", f"{p['vx']:.6g}", f"{p['vy']:.6g}",
+                            f"{p['v']:.6g}", f"{p['k_x']:.6g}", f"{p['k_z']:.6g}"])
         messagebox.showinfo("Готово", "Таблица расходов сохранена.")
 
     def show_help(self):
@@ -1462,16 +1402,19 @@ class App:
    • «Выровнять границы» — боковые грани строго вертикальны (обязательно!).
    • Напор слева/справа задаётся В МЕТРАХ ОТ НИЖНЕЙ границы.
    • Низ всегда непроницаемый: ∂H/∂n = 0.
-   • «Границы на контуре» → клик по сегменту → тип ГУ
-     (напор / высачивание H=z / уровень воды / непроницаемая).
+   • «Границы на контуре» → клик по сегменту → тип ГУ (напор / высачивание H=z / уровень воды / непроницаемая).
    • Галочка «Правая грань проницаема» даёт участок высачивания.
-   • Результат — гидродинамическая сетка: кривая депрессии,
-     линии равных напоров, линии тока. Плюс расходы через границы.
+   • Результат — гидродинамическая сетка: кривая депрессии, линии равных напоров, линии тока. Плюс расходы через границы.
    • Кнопка «Методика» — какие уравнения и библиотеки использованы.
 
 7. СВОЙСТВА СЛОЯ
-   Двойной клик по слою. Галочка «Брать из справочника» блокирует поля;
-   снимите её, чтобы ввести лабораторные k_x, k_z, угол α и др.
+   Двойной клик по слою. Галочка «Брать из справочника» блокирует поля; снимите её, чтобы ввести лабораторные k_x, k_z, угол α и др.
+
+8. РЕДАКТИРОВАНИЕ СЛОЕВ
+   Выберите слой в списке. Появятся синие точки на вершинах.
+   • ЛКМ — двигать вершину.
+   • ПКМ — удалить вершину (минимум 3).
+   • Двойной клик по линии — добавить вершину.
 """
         txt.insert("1.0", HELP_TEXT + extra)
         txt.config(state=tk.DISABLED)

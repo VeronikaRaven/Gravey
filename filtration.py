@@ -1,14 +1,5 @@
 # filtration.py
-"""Фильтрация: МКЭ (линейные треугольники) + закон Дарси.
-
-Этап 2:
-  * анизотропия k_x/k_z с углом залегания α (тензор проницаемости);
-  * строгие ГУ: низ непроницаемый, напор от низа, участки высачивания,
-    пользовательские ГУ на сегментах верхнего контура;
-  * итерационное построение кривой депрессии (z_d = H_d, критерий ε1);
-  * гидродинамическая сетка: депрессия + эквипотенциали + линии тока;
-  * расходы через границы и расход в каждой точке (закон Дарси).
-"""
+"""Фильтрация: МКЭ (линейные треугольники) + закон Дарси."""
 import math
 from dataclasses import dataclass, field
 
@@ -22,13 +13,11 @@ from geometry import SlopeGeometry, WaterTable, is_point_in_poly, polyline_y_at
 from layers import LayerCollection, SoilLayer
 
 
-# --------------------------------------------------------------- описание ГУ
 @dataclass
 class BoundaryCondition:
-    """ГУ на сегменте контура или на боковой грани."""
-    kind: str = "impermeable"      # impermeable | head | seepage | water_level
-    value: float = 0.0             # для head — метры ОТ НИЗА модели
-    segment: tuple = None          # ((x1,y1),(x2,y2)) — если задано пользователем
+    kind: str = "impermeable"
+    value: float = 0.0
+    segment: tuple = None
     label: str = ""
 
     def to_dict(self):
@@ -73,15 +62,13 @@ class FiltrationResult:
 
 
 class FEMFiltrationSolver:
-    """Ядро МКЭ. Порядок вызова: generate_mesh -> solve -> постпроцессинг."""
-
     def __init__(self, settings=None):
         self.cfg = dict(FILTRATION_SOLVER_SETTINGS)
         if settings:
             self.cfg.update(settings)
         self.nodes = np.empty((0, 2))
         self.elements = np.empty((0, 3), dtype=int)
-        self.element_k = np.empty((0, 3))     # k_xx, k_zz, k_xz на элемент
+        self.element_k = np.empty((0, 3))
         self.heads = None
         self.velocities = None
         self.geom = None
@@ -93,7 +80,6 @@ class FEMFiltrationSolver:
         self._b = None
         self._c = None
 
-    # ============================================================ 1. СЕТКА
     def generate_mesh(self, contour_points, layers=None, points_per_meter=None):
         ppm = points_per_meter or self.cfg["points_per_meter"]
         self.geom = SlopeGeometry(contour_points)
@@ -112,7 +98,6 @@ class FEMFiltrationSolver:
         pts = [tuple(p) for p in cand if is_point_in_poly(tuple(p), self.geom.points)]
         pts.extend(self.geom.points)
 
-        # сгущение у границ слоёв и у вершин контура
         for l in self.layers.active():
             pts.extend(l.polygon)
             pts.extend(self._densify(l.polygon, step))
@@ -131,6 +116,13 @@ class FEMFiltrationSolver:
         self.elements = np.array(keep, dtype=int)
         if len(self.elements) == 0:
             raise ValueError("Триангуляция не покрыла область")
+
+        # --- ИСПРАВЛЕНИЕ: Удаляем "висячие" узлы, которые не попали ни в один треугольник ---
+        used_indices = np.unique(self.elements)
+        self.nodes = self.nodes[used_indices]
+        map_old_to_new = {old: new for new, old in enumerate(used_indices)}
+        self.elements = np.array([[map_old_to_new[idx] for idx in elem] for elem in self.elements])
+        # ---------------------------------------------------------------------------------
 
         default = SoilLayer()
         self.element_k = np.zeros((len(self.elements), 3))
@@ -166,7 +158,6 @@ class FEMFiltrationSolver:
         self._c = np.column_stack([x3 - x2, x1 - x3, x2 - x1])
 
     def _check_boundary_verticality(self):
-        """Руководитель: «всегда граница ровная, не ступеньками»."""
         xmin, ymin, xmax, ymax = self.geom.bounds
         tol = max(1e-6, (xmax - xmin) * 0.02)
         for name, xv in (("левая", xmin), ("правая", xmax)):
@@ -175,10 +166,9 @@ class FEMFiltrationSolver:
                 spread = max(p[0] for p in side) - min(p[0] for p in side)
                 if spread > tol:
                     self.warnings.append(
-                        f"{name.capitalize()} граница не вертикальна (разброс {spread:.2f} м). "
+                        f"{name.capitalize()} граница не вертикальна. "
                         f"Рекомендуется «Выровнять границы».")
 
-    # ================================================ 2. СБОРКА И РЕШЕНИЕ
     def _assemble_base(self):
         n = len(self.nodes)
         K = lil_matrix((n, n))
@@ -196,7 +186,6 @@ class FEMFiltrationSolver:
         self._K_base = K.tocsr()
 
     def _collect_dirichlet(self, water_points, bc_user, depression=None):
-        """Возвращает {индекс узла: напор} и текстовое описание ГУ."""
         xmin, ymin, xmax, ymax = self.geom.bounds
         wt = WaterTable(water_points)
         tol_x = max(1e-6, (xmax - xmin) * 0.012)
@@ -218,14 +207,14 @@ class FEMFiltrationSolver:
                     if y <= ymin + float(right_head) + tol_y:
                         fixed[i] = ymin + float(right_head)
                 elif right_seepage:
-                    fixed[i] = y                       # H = z, высачивание
-        summary.append(f"Левая грань: напор "
-                       f"{left_head if left_head is not None else 'из УГВ'} м от низа")
+                    fixed[i] = y
+
+        summary.append(f"Левая грань: напор {left_head if left_head is not None else 'из УГВ'} м от низа")
         summary.append("Правая грань: " + (f"напор {right_head} м" if right_head is not None
-                       else ("высачивание H=z" if right_seepage else "непроницаемая")))
+                                           else ("высачивание H=z" if right_seepage else "непроницаемая")))
         summary.append("Низ: непроницаемый (∂H/∂n = 0)")
 
-        # --- пользовательские ГУ на сегментах контура ---
+        # --- ИСПРАВЛЕНИЕ: Пользовательские ГУ на сегментах контура ---
         for bc in self.bc_list:
             if bc.segment is None:
                 continue
@@ -251,7 +240,14 @@ class FEMFiltrationSolver:
             if surf is not None and abs(y - surf) <= tol_y and wy > surf + tol_y:
                 fixed[i] = wy
 
-        # --- кривая депрессии: H = z (свободная поверхность, линия тока) ---
+        # --- ИСПРАВЛЕНИЕ: Высачивание на наклонной правой грани ---
+        if right_seepage:
+            for i, (x, y) in enumerate(self.nodes):
+                surf = self.geom.surface_y(x)
+                if surf is not None and abs(y - surf) <= tol_y and x > (xmin + xmax) / 2:
+                    fixed[i] = y
+
+        # --- кривая депрессии: H = z ---
         if depression:
             dep_nodes = self._nodes_on_polyline(depression, tol_y * 2.0)
             for i in dep_nodes:
@@ -261,7 +257,9 @@ class FEMFiltrationSolver:
 
     @staticmethod
     def _point_near_segment(pt, a, b, tol):
-        x0, y0 = pt; x1, y1 = a; x2, y2 = b
+        x0, y0 = pt;
+        x1, y1 = a;
+        x2, y2 = b
         dx, dy = x2 - x1, y2 - y1
         L2 = dx * dx + dy * dy
         if L2 < 1e-12:
@@ -284,17 +282,19 @@ class FEMFiltrationSolver:
                              "Задайте напор на левой грани или УГВ.")
         K = self._K_base.tolil()
         F = np.zeros(len(self.nodes))
-        BIG = 1e20
+
+        # ИСПРАВЛЕНИЕ: Уменьшен BIG, чтобы не было переполнения
+        BIG = 1e10
         for i, H in fixed.items():
             K.rows[i] = [i]
             K.data[i] = [BIG]
             F[i] = BIG * H
+
         h = spsolve(K.tocsr(), F)
         if not np.all(np.isfinite(h)):
             raise ValueError("СЛАУ не решилась: проверьте геометрию и ГУ")
         return h
 
-    # ================================ 3. КРИВАЯ ДЕПРЕССИИ (итерации)
     def _initial_depression(self, water_points, bc_user, npts=40):
         xmin, ymin, xmax, ymax = self.geom.bounds
         wt = WaterTable(water_points)
@@ -308,7 +308,7 @@ class FEMFiltrationSolver:
         elif bc_user.get("right_seepage"):
             z_end = max(ymin, min(z_start, self.geom.surface_y(xmax) or ymin))
         else:
-            z_end = ymin                       # непроницаемая правая грань
+            z_end = ymin
         xs = np.linspace(xmin, xmax, npts)
         curve = []
         for x in xs:
@@ -322,7 +322,6 @@ class FEMFiltrationSolver:
         return curve
 
     def solve(self, water_points=None, bc_user=None, custom_bc=None):
-        """Полный цикл: сетка уже построена; итерации по кривой депрессии."""
         bc_user = dict(bc_user or {})
         self.bc_list = [BoundaryCondition.from_dict(d) if isinstance(d, dict) else d
                         for d in (custom_bc or [])]
@@ -352,7 +351,6 @@ class FEMFiltrationSolver:
                 residual_c = 0.0
                 break
 
-            # (2.1.12): |z_d,k − H_d,k| ≤ ε1 ; иначе (2.1.13) z = H
             new_curve, diffs = [], []
             xmin, _, xmax, _ = self.geom.bounds
             for (x, z) in curve:
@@ -379,13 +377,11 @@ class FEMFiltrationSolver:
         if not self.converged and do_iter:
             self.warnings.append(
                 f"Кривая депрессии не сошлась за {it} итераций "
-                f"(невязка {residual_c:.3f} м > ε1={eps_c}). "
-                f"Увеличьте число итераций или плотность сетки.")
+                f"(невязка {residual_c:.3f} м > ε1={eps_c}).")
         self.calculate_darcy_vectors()
         return self.heads
 
     def _head_at_x(self, heads, x, z_hint):
-        """Напор вблизи вертикали x на высоте ~z_hint (интерполяция по узлам)."""
         xmin, _, xmax, _ = self.geom.bounds
         dx = (xmax - xmin) / 60.0
         idx = np.where(np.abs(self.nodes[:, 0] - x) < dx)[0]
@@ -408,7 +404,6 @@ class FEMFiltrationSolver:
                 out.append((float(x), float(best)))
         return out
 
-    # ============================================== 4. ПОСТПРОЦЕССИНГ
     def calculate_darcy_vectors(self):
         if self.heads is None:
             raise ValueError("Сначала выполните solve()")
@@ -451,7 +446,6 @@ class FEMFiltrationSolver:
         return out
 
     def streamlines(self, n_seeds=9, max_steps=600):
-        """Линии тока: интегрирование v. При k_x≠k_z НЕ ортогональны изолиниям."""
         if self.velocities is None:
             self.calculate_darcy_vectors()
         centers = self.element_centers()
@@ -481,15 +475,12 @@ class FEMFiltrationSolver:
         return lines
 
     def boundary_discharges(self):
-        """Q = Σ (v·n)·Δl по границе, м²/сут на 1 м длины. Контроль баланса."""
         if self.velocities is None:
             self.calculate_darcy_vectors()
         xmin, ymin, xmax, ymax = self.geom.bounds
         centers = self.element_centers()
-        speeds = np.linalg.norm(self.velocities, axis=1)
         tol = max(1e-6, (xmax - xmin) * 0.02)
         q = {"left": 0.0, "right": 0.0, "bottom": 0.0, "top": 0.0}
-        # интегрируем по граничным рёбрам треугольников
         edge_count = {}
         for ei, e in enumerate(self.elements):
             for a, b in ((0, 1), (1, 2), (2, 0)):
@@ -497,13 +488,12 @@ class FEMFiltrationSolver:
                 edge_count[key] = edge_count.get(key, 0) + 1
         for (i, j), cnt in edge_count.items():
             if cnt != 1:
-                continue                      # внутреннее ребро
+                continue
             p1, p2 = self.nodes[i], self.nodes[j]
             mid = (p1 + p2) / 2.0
             L = float(np.linalg.norm(p2 - p1))
             ei = int(np.argmin(np.linalg.norm(centers - mid, axis=1)))
             v = self.velocities[ei]
-            # внешняя нормаль
             n = np.array([p2[1] - p1[1], -(p2[0] - p1[0])])
             nn = np.linalg.norm(n)
             if nn < 1e-12:
@@ -531,7 +521,6 @@ class FEMFiltrationSolver:
         return q
 
     def point_discharges(self, nx=12, ny=8):
-        """Расход (скорость Дарси) в характерных точках — для таблицы/CSV."""
         if self.velocities is None:
             self.calculate_darcy_vectors()
         centers = self.element_centers()
@@ -554,7 +543,6 @@ class FEMFiltrationSolver:
         return rows
 
     def seepage_face(self):
-        """Участок высачивания: где на выходной грани H ≥ z."""
         if self.heads is None:
             return []
         xmin, ymin, xmax, ymax = self.geom.bounds
@@ -576,8 +564,6 @@ class FEMFiltrationSolver:
 
 
 class FiltrationCalculator:
-    """Фасад для GUI: один вызов solve() -> FiltrationResult."""
-
     def __init__(self, points, layers=None, points_per_meter=None, settings=None):
         self.solver = FEMFiltrationSolver(settings)
         self.points = points
@@ -604,6 +590,6 @@ class FiltrationCalculator:
                 bc_summary=s.bc_summary, warnings=list(s.warnings),
                 point_discharges=s.point_discharges())
             return res
-        except Exception as exc:            # noqa: BLE001
+        except Exception as exc:
             self.error = str(exc)
             return None
