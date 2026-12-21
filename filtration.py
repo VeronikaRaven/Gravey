@@ -1,37 +1,81 @@
 # filtration.py
-"""Фильтрация: МКЭ (линейные треугольники) + закон Дарси.
-Исправлено: сетка только внутри контура, корректная кривая депрессии, 
-линии напоров только в зоне насыщения, исправлена ошибка head_residual.
-"""
-import math
+"""Расчёт фильтрации методом конечных элементов (Q1-сетка на прямоугольниках с обрезкой)."""
 from dataclasses import dataclass, field
+import math
 import numpy as np
-from scipy.spatial import Delaunay
-from scipy.sparse import lil_matrix
-from scipy.sparse.linalg import spsolve
-from config import FILTRATION_SOLVER_SETTINGS
-from geometry import SlopeGeometry, WaterTable, is_point_in_poly
-from layers import LayerCollection, SoilLayer
+
+from geometry import SlopeGeometry, WaterTable, distance_to_segment
+from layers import LayerCollection
+
 
 @dataclass
 class BoundaryCondition:
-    kind: str = "impermeable"
-    value: float = 0.0
-    segment: tuple = None
+    kind: str = "head"          # head | seepage | water_level | impermeable
+    value: float = 0.0          # напор в м от низа
+    segment: tuple = field(default_factory=tuple)  # ((x1, y1), (x2, y2))
     label: str = ""
 
     def to_dict(self):
-        return {"kind": self.kind, "value": self.value,
-                "segment": [list(p) for p in self.segment] if self.segment else None,
-                "label": self.label}
+        return {
+            "kind": self.kind,
+            "value": float(self.value),
+            "segment": [list(p) for p in self.segment] if self.segment else [],
+            "label": self.label,
+        }
 
     @classmethod
     def from_dict(cls, d):
-        seg = d.get("segment")
-        return cls(kind=d.get("kind", "impermeable"),
-                   value=float(d.get("value", 0.0)),
-                   segment=tuple(tuple(p) for p in seg) if seg else None,
-                   label=d.get("label", ""))
+        seg = d.get("segment") or []
+        seg_t = tuple(tuple(map(float, p)) for p in seg[:2]) if len(seg) >= 2 else ()
+        return cls(
+            kind=d.get("kind", "head"),
+            value=float(d.get("value", 0.0)),
+            segment=seg_t,
+            label=d.get("label", ""),
+        )
+
+
+@dataclass
+class DrainageZone:
+    """Круговой/зональный дренаж: режим 1 — ламинарный, 2 — турбулентный."""
+    x: float
+    y: float
+    radius: float = 1.0
+    mode: str = "laminar"       # "laminar" | "turbulent"
+    head: float = -1.0          # фиксированный напор (м от низа), если задан >= 0
+    conductivity: float = 1.0   # коэффициент усиления/дренирования
+    beta_turb: float = 0.35     # параметр нелинейности Форхгеймера для турбулентного режима
+
+    def to_dict(self):
+        return {
+            "x": float(self.x),
+            "y": float(self.y),
+            "radius": float(self.radius),
+            "mode": self.mode,
+            "head": float(self.head),
+            "conductivity": float(self.conductivity),
+            "beta_turb": float(self.beta_turb),
+        }
+
+    @classmethod
+    def from_dict(cls, d):
+        mode_raw = d.get("mode", "laminar")
+        if mode_raw in (1, "1", "laminar", "ламинарный"):
+            mode = "laminar"
+        elif mode_raw in (2, "2", "turbulent", "турбулентный"):
+            mode = "turbulent"
+        else:
+            mode = "laminar"
+        return cls(
+            x=float(d.get("x", 0.0)),
+            y=float(d.get("y", 0.0)),
+            radius=max(1e-3, float(d.get("radius", 1.0))),
+            mode=mode,
+            head=float(d.get("head", -1.0)),
+            conductivity=max(1e-3, float(d.get("conductivity", 1.0))),
+            beta_turb=max(0.0, float(d.get("beta_turb", 0.35))),
+        )
+
 
 @dataclass
 class FiltrationResult:
@@ -39,613 +83,557 @@ class FiltrationResult:
     elements: np.ndarray
     heads: np.ndarray
     velocities: np.ndarray
-    centers: np.ndarray
-    speeds: np.ndarray
-    depression: list = field(default_factory=list)
-    equipotentials: list = field(default_factory=list)
-    streamlines: list = field(default_factory=list)
-    seepage_segments: list = field(default_factory=list)
-    discharge: dict = field(default_factory=dict)
-    iterations: int = 0
-    curve_residual: float = 0.0
-    head_residual: float = 0.0
-    converged: bool = False
-    bc_summary: list = field(default_factory=list)
+    depression: list
+    equipotentials: list
+    streamlines: list
+    seepage_segments: list
+    discharge: dict
+    point_discharges: list
+    iterations: int
+    curve_residual: float
+    head_residual: float
+    converged: bool
     warnings: list = field(default_factory=list)
-    point_discharges: list = field(default_factory=list)
+    anisotropic: bool = False
 
     def vectors_for_canvas(self):
-        mx = self.speeds.max() if self.speeds.size and self.speeds.max() > 0 else 1.0
-        return (self.centers, self.velocities[:, 0] / mx * 0.5,
-                self.velocities[:, 1] / mx * 0.5, self.speeds)
+        centers = []
+        vx, vy, mags = [], [], []
+        if len(self.elements) == 0 or len(self.velocities) == 0:
+            return centers, vx, vy, mags
+        vmax = max(float(np.max(np.linalg.norm(self.velocities, axis=1))), 1e-9)
+        for elem, vel in zip(self.elements, self.velocities):
+            pts = self.nodes[elem]
+            cx = float(np.mean(pts[:, 0]))
+            cy = float(np.mean(pts[:, 1]))
+            speed = float(math.hypot(vel[0], vel[1]))
+            centers.append((cx, cy))
+            vx.append(float(vel[0]) / vmax)
+            vy.append(float(vel[1]) / vmax)
+            mags.append(speed)
+        return centers, vx, vy, mags
+
 
 class FEMFiltrationSolver:
-    def __init__(self, settings=None):
-        self.cfg = dict(FILTRATION_SOLVER_SETTINGS)
-        if settings: self.cfg.update(settings)
-        self.nodes = np.empty((0, 2))
-        self.elements = np.empty((0, 3), dtype=int)
-        self.element_k = np.empty((0, 3))
+    def __init__(self, geom, layers, settings=None):
+        self.geom = geom
+        self.layers = layers if isinstance(layers, LayerCollection) else LayerCollection.from_list(layers or [])
+        self.settings = dict(settings or {})
+        self.nodes = None
+        self.elements = None
         self.heads = None
         self.velocities = None
-        self.geom = None
-        self.layers = LayerCollection()
-        self.warnings = []
-        self.bc_list = []
-        self._K_base = None
-        self._area = None
-        self._b = None
-        self._c = None
-        self.depression_curve = [] # Сохраняем для постпроцессинга
-        
-        # Инициализация атрибутов, которые читаются снаружи
-        self.iterations = 0
-        self.curve_residual = 0.0
         self.head_residual = 0.0
-        self.converged = False
-
-    def generate_mesh(self, contour_points, layers=None, points_per_meter=None):
-        ppm = points_per_meter or self.cfg["points_per_meter"]
-        self.geom = SlopeGeometry(contour_points)
-        if not self.geom.valid:
-            raise ValueError("Для построения сетки нужно минимум 3 точки контура")
-        self.layers = layers if isinstance(layers, LayerCollection) \
-            else LayerCollection.from_list(layers or [])
-        self.warnings = []
-
-        xmin, ymin, xmax, ymax = self.geom.bounds
-        step = 1.0 / max(0.2, ppm)
-        
-        # Генерация кандидатов
-        xs = np.arange(xmin, xmax + step * 0.5, step)
-        ys = np.arange(ymin, ymax + step * 0.5, step)
-        xx, yy = np.meshgrid(xs, ys)
-        cand = np.column_stack((xx.ravel(), yy.ravel()))
-        
-        # ФИЛЬТРАЦИЯ: Оставляем только точки ВНУТРИ контура
-        pts = [tuple(p) for p in cand if is_point_in_poly(tuple(p), self.geom.points)]
-        pts.extend(self.geom.points) # Добавляем вершины контура
-        
-        # Сгущение у границ слоев
-        for l in self.layers.active():
-            pts.extend(l.polygon)
-            pts.extend(self._densify(l.polygon, step))
-        pts.extend(self._densify(self.geom.points, step, closed=True))
-
-        # Удаление дубликатов
-        uniq = {}
-        for p in pts:
-            uniq[(round(float(p[0]), 6), round(float(p[1]), 6))] = (float(p[0]), float(p[1]))
-        self.nodes = np.array(list(uniq.values()))
-        
-        if len(self.nodes) < 3:
-            raise ValueError("Слишком мало узлов для триангуляции")
-
-        # Триангуляция Делоне
-        tri = Delaunay(self.nodes)
-        
-        # ФИЛЬТРАЦИЯ ЭЛЕМЕНТОВ: Центроид треугольника должен быть внутри контура
-        keep = []
-        for e in tri.simplices:
-            centroid = self.nodes[e].mean(axis=0)
-            if is_point_in_poly(tuple(centroid), self.geom.points):
-                keep.append(e)
-        
-        self.elements = np.array(keep, dtype=int)
-        if len(self.elements) == 0:
-            raise ValueError("Триангуляция не покрыла область")
-
-        # Очистка висячих узлов
-        used_indices = np.unique(self.elements)
-        self.nodes = self.nodes[used_indices]
-        map_old_to_new = {old: new for new, old in enumerate(used_indices)}
-        self.elements = np.array([[map_old_to_new[idx] for idx in elem] for elem in self.elements])
-
-        # Назначение свойств
-        default = SoilLayer()
-        self.element_k = np.zeros((len(self.elements), 3))
-        for i, e in enumerate(self.elements):
-            lay = self.layers.layer_at(tuple(self.nodes[e].mean(axis=0))) or default
-            self.element_k[i] = lay.k_tensor()
-
-        self._precompute_geometry()
-        return len(self.nodes), len(self.elements)
+        self.bc_list = []
+        self.drains = []
 
     @staticmethod
-    def _densify(poly, step, closed=False):
-        out = []
-        n = len(poly)
-        rng = range(n) if closed else range(n - 1)
-        for i in rng:
-            (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
-            L = math.hypot(x2 - x1, y2 - y1)
-            k = int(L / step)
-            for j in range(1, k + 1):
-                t = j / (k + 1)
-                out.append((x1 + t * (x2 - x1), y1 + t * (y2 - y1)))
-        return out
+    def _point_near_segment(pt, p1, p2, tol):
+        return distance_to_segment(pt, p1, p2) <= tol
 
-    def _precompute_geometry(self):
-        p = self.nodes[self.elements]
-        x1, y1 = p[:, 0, 0], p[:, 0, 1]
-        x2, y2 = p[:, 1, 0], p[:, 1, 1]
-        x3, y3 = p[:, 2, 0], p[:, 2, 1]
-        self._area = 0.5 * np.abs((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1))
-        self._b = np.column_stack([y2 - y3, y3 - y1, y1 - y2])
-        self._c = np.column_stack([x3 - x2, x1 - x3, x2 - x1])
-
-    def _assemble_base(self):
-        n = len(self.nodes)
-        K = lil_matrix((n, n))
-        good = self._area > 1e-9
-        for i in np.where(good)[0]:
-            e = self.elements[i]
-            b, c = self._b[i], self._c[i]
-            kxx, kzz, kxz = self.element_k[i]
-            ke = (kxx * np.outer(b, b) + kzz * np.outer(c, c) + kxz * (np.outer(b, c) + np.outer(c, b))) / (4.0 * self._area[i])
-            for a in range(3):
-                for bb in range(3):
-                    K[e[a], e[bb]] += ke[a, bb]
-        self._K_base = K.tocsr()
-
-    def _collect_dirichlet(self, water_points, bc_user, depression=None):
+    def _build_grid(self, ppm):
         xmin, ymin, xmax, ymax = self.geom.bounds
-        wt = WaterTable(water_points)
-        tol_x = max(1e-6, (xmax - xmin) * 0.012)
-        tol_y = max(1e-6, (ymax - ymin) * 0.012)
-        fixed, summary = {}, []
+        span_x = max(xmax - xmin, 1e-3)
+        span_y = max(ymax - ymin, 1e-3)
+        nx = max(6, min(90, int(round(span_x * ppm)) + 1))
+        ny = max(6, min(90, int(round(span_y * ppm)) + 1))
+        xs = np.linspace(xmin, xmax, nx)
+        ys = np.linspace(ymin, ymax, ny)
 
-        left_head = bc_user.get("left_head")
-        right_head = bc_user.get("right_head")
-        right_seepage = bc_user.get("right_seepage", False)
+        nodes = np.array([(x, y) for y in ys for x in xs], dtype=float)
+        elements = []
+        active_nodes = np.zeros(len(nodes), dtype=bool)
+        for idx, (x, y) in enumerate(nodes):
+            active_nodes[idx] = self.geom.contains((float(x), float(y))) or (
+                abs(y - ymin) < 1e-6 and xmin - 1e-6 <= x <= xmax + 1e-6
+            )
 
-        # Боковые грани
-        for i, (x, y) in enumerate(self.nodes):
-            # Левая
-            if abs(x - xmin) <= tol_x:
-                h = float(left_head) if left_head is not None else wt.head_at(x, datum=ymin)
-                if h > 0 and y <= ymin + h + tol_y:
-                    fixed[i] = ymin + h
-            # Правая
-            elif abs(x - xmax) <= tol_x:
-                if right_head is not None:
-                    if y <= ymin + float(right_head) + tol_y:
-                        fixed[i] = ymin + float(right_head)
-                elif right_seepage:
-                    # Временно отключаем полное высачивание, чтобы проверить сходимость
-                    # Фиксируем только самый нижний узел справа как H=ymin (дренаж)
-                    if abs(y - ymin) < tol_y * 2:
-                        fixed[i] = ymin
-            
-        # Затопленная поверхность
-        for i, (x, y) in enumerate(self.nodes):
-            surf = self.geom.surface_y(x)
-            wy = wt.y_at(x, default=-1e9)
-            if surf is not None and abs(y - surf) <= tol_y and wy > surf + tol_y:
-                fixed[i] = wy
+        for j in range(ny - 1):
+            for i in range(nx - 1):
+                n0 = j * nx + i
+                n1 = n0 + 1
+                n2 = n0 + nx + 1
+                n3 = n0 + nx
+                quad = (n0, n1, n2, n3)
+                cx = float(np.mean(nodes[list(quad), 0]))
+                cy = float(np.mean(nodes[list(quad), 1]))
+                if self.geom.contains((cx, cy)):
+                    elements.append(quad)
+                    for k in quad:
+                        active_nodes[k] = True
 
-        # Высачивание на правой грани (наклонной)
-        if right_seepage:
-            for i, (x, y) in enumerate(self.nodes):
-                surf = self.geom.surface_y(x)
-                # Если узел на поверхности и справа от центра (условно)
-                if surf is not None and abs(y - surf) <= tol_y and x > (xmin + xmax) / 2:
-                    fixed[i] = y
+        self.nodes = nodes
+        self.elements = np.array(elements, dtype=int) if elements else np.zeros((0, 4), dtype=int)
+        return xs, ys, active_nodes
 
-        # Кривая депрессии (H = z)
-        if depression:
-            dep_nodes = self._nodes_on_polyline(depression, tol_y * 2.0)
-            for i in dep_nodes:
-                fixed[i] = float(self.nodes[i, 1])
-        
-        return fixed, summary
+    def _layer_k(self, x, y):
+        lay = self.layers.layer_at((x, y))
+        if lay is None:
+            return 0.05, 0.02, 0.0
+        kxx, kzz, kxz = lay.k_tensor()
+        return max(0.0, float(kxx)), max(0.0, float(kzz)), float(kxz)
 
-    @staticmethod
-    def _point_near_segment(pt, a, b, tol):
-        x0, y0 = pt; x1, y1 = a; x2, y2 = b
-        dx, dy = x2 - x1, y2 - y1
-        L2 = dx * dx + dy * dy
-        if L2 < 1e-12: return math.hypot(x0 - x1, y0 - y1) <= tol
-        t = max(0.0, min(1.0, ((x0 - x1) * dx + (y0 - y1) * dy) / L2))
-        return math.hypot(x0 - (x1 + t * dx), y0 - (y1 + t * dy)) <= tol
+    def _drain_factor_at(self, x, y, grad_mag):
+        factor = 1.0
+        for d in self.drains:
+            dist = math.hypot(x - d.x, y - d.y)
+            if dist <= d.radius:
+                if d.mode == "laminar":
+                    factor = max(factor, d.conductivity)
+                else:
+                    turb_damp = 1.0 / (1.0 + d.beta_turb * max(0.0, grad_mag))
+                    factor = max(factor, d.conductivity * turb_damp)
+        return factor
 
-    def _nodes_on_polyline(self, line, tol):
-        idx = []
-        for i, (x, y) in enumerate(self.nodes):
-            for j in range(len(line) - 1):
-                if self._point_near_segment((x, y), line[j], line[j + 1], tol):
-                    idx.append(i)
-                    break
-        return idx
-
-    def _solve_heads(self, fixed):
-        if not fixed:
-            raise ValueError("Не задано ни одного граничного условия по напору (Dirichlet).")
-        
-        K = self._K_base.tolil()
-        F = np.zeros(len(self.nodes))
-        BIG = 1e10
-        for i, H in fixed.items():
-            K.rows[i] = [i]
-            K.data[i] = [BIG]
-            F[i] = BIG * H
-        h = spsolve(K.tocsr(), F)
-        if not np.all(np.isfinite(h)):
-            raise ValueError("СЛАУ не решилась")
-        return h
-
-    def _initial_depression(self, water_points, bc_user, npts=40):
-        """
-        Строит начальное приближение кривой депрессии.
-        Начинается в точке входа воды в грунт.
-        """
+    def _collect_dirichlet(self, xs, ys, active_nodes, bc, wt, dep_y_fn):
         xmin, ymin, xmax, ymax = self.geom.bounds
-        wt = WaterTable(water_points)
-        h_left = bc_user.get("left_head")
-        
-        # Уровень воды слева
-        water_level_y = ymin + float(h_left) if h_left is not None else wt.y_at(xmin, ymin)
-        
-        # Поиск точки входа (пересечение уровня воды и левого откоса)
-        entry_x = xmin
-        # Сканируем слева направо
-        for x_scan in np.linspace(xmin, xmax, 100):
-            y_surf = self.geom.surface_y(x_scan)
-            if y_surf is not None and y_surf >= water_level_y:
-                # Нашли точку, где земля выше воды -> это точка входа
-                entry_x = x_scan
-                break
-        
-        # Точка выхода
-        rh = bc_user.get("right_head")
-        if rh is not None:
-            z_end = ymin + float(rh)
-        elif bc_user.get("right_seepage"):
-            z_end = ymin # Упрощенно, пойдет вниз
-        else:
-            z_end = ymin
-            
-        xs = np.linspace(entry_x, xmax, npts)
-        curve = []
-        for x in xs:
-            # Линейная интерполяция от входа к выходу
-            if xmax - entry_x > 1e-9:
-                z = water_level_y + (z_end - water_level_y) * (x - entry_x) / (xmax - entry_x)
-            else:
-                z = water_level_y
-            
-            top = self.geom.surface_y(x)
-            bot, _ = self.geom.get_slope_height(x)
-            if top is None: continue
-            
-            # Ограничиваем телом откоса
-            z = min(max(z, (bot or ymin) + 1e-3), top)
-            curve.append((float(x), float(z)))
-        return curve
+        tol_x = (xs[1] - xs[0]) * 0.6 if len(xs) > 1 else 0.25
+        tol_y = (ys[1] - ys[0]) * 0.6 if len(ys) > 1 else 0.25
+        fixed = {}
 
-    def _smooth_curve(self, curve, window=3):
-        """Сглаживает кривую депрессии, чтобы убрать численные зигзаги."""
-        if len(curve) < window:
-            return curve
-        
-        smoothed = []
-        # Первые и последние точки оставляем как есть (граничные условия)
-        for i in range(len(curve)):
-            if i < window // 2 or i >= len(curve) - (window // 2):
-                smoothed.append(curve[i])
-            else:
-                # Скользящее среднее
-                neighbors = curve[i - window//2 : i + window//2 + 1]
-                avg_y = sum(p[1] for p in neighbors) / len(neighbors)
-                smoothed.append((curve[i][0], avg_y))
-        return smoothed
+        left_h = bc.get("left_head")
+        right_h = bc.get("right_head")
+        right_seepage = bool(bc.get("right_seepage", False))
 
-    def solve(self, water_points=None, bc_user=None, custom_bc=None):
-        bc_user = dict(bc_user or {})
-        self.bc_list = [BoundaryCondition.from_dict(d) if isinstance(d, dict) else d for d in (custom_bc or [])]
-        if self._K_base is None: self._assemble_base()
+        for idx, (x, y) in enumerate(self.nodes):
+            if not active_nodes[idx]:
+                continue
+            if left_h is not None and abs(x - xmin) <= tol_x:
+                top_y = self.geom.surface_y(float(x))
+                if top_y is None or y <= ymin + float(left_h) + tol_y * 0.5:
+                    fixed[idx] = ymin + float(left_h)
+            if right_h is not None and abs(x - xmax) <= tol_x:
+                if y <= ymin + float(right_h) + tol_y * 0.5:
+                    fixed[idx] = ymin + float(right_h)
+            elif right_seepage and abs(x - xmax) <= tol_x:
+                dep_r = dep_y_fn(float(x))
+                if dep_r is not None and ymin <= y <= dep_r + tol_y * 0.5:
+                    fixed[idx] = float(y)
 
-        eps_h = self.cfg["eps_head"]
-        eps_c = self.cfg["eps_curve"]
-        relax = self.cfg["relax"]
-        do_iter = self.cfg["depression_iterations"]
+        for d in self.drains:
+            if d.head >= 0:
+                for idx, (x, y) in enumerate(self.nodes):
+                    if active_nodes[idx] and math.hypot(x - d.x, y - d.y) <= d.radius:
+                        fixed[idx] = ymin + d.head
 
-        curve = self._initial_depression(water_points, bc_user)
-        prev_heads = None
-        
-        # Инициализация остатков
-        residual_c = float("inf")
-        residual_h = float("inf")
-        it = 0
-
-        relax = 0.3 
-        
-        for it in range(1, self.cfg["max_iter"] + 1):
-            fixed, summary = self._collect_dirichlet(water_points, bc_user,
-                                                     curve if do_iter else None)
-            
-            if not fixed:
-                 self.warnings.append("Нет ГУ.")
-                 break
-
-            heads = self._solve_heads(fixed)
-            residual_h = float(np.max(np.abs(heads - prev_heads))) if prev_heads is not None else 1.0
-            prev_heads = heads.copy()
-
-            if not do_iter:
-                residual_c = 0.0
-                break
-
-            new_curve, diffs = [], []
-            for (x, z) in curve:
-                H = self._head_at_x(heads, x, z)
-                diffs.append(abs(H - z))
-                
-                # Стандартная коррекция
-                z_new = z + relax * (H - z)
-                
-                top = self.geom.surface_y(x)
-                bot, _ = self.geom.get_slope_height(x)
-                if top is not None:
-                    z_new = min(max(z_new, (bot or 0.0) + 1e-3), top)
-                new_curve.append((x, float(z_new)))
-            
-            # --- ИСПРАВЛЕНИЕ: Сглаживаем кривую перед следующей итерацией ---
-            new_curve = self._smooth_curve(new_curve, window=5)
-            # ---------------------------------------------------------------
-
-            residual_c = max(diffs) if diffs else 0.0
-            curve = new_curve
-            
-            # Критерий останова
-            if residual_c <= eps_c and residual_h <= max(eps_h, 1e-4):
-                break
-
-        self.heads = heads if 'heads' in locals() else np.zeros(len(self.nodes))
-        self.depression_curve = curve if do_iter else self._extract_depression(self.heads)
-        
-        # Сохранение результатов в атрибуты экземпляра
-        self.iterations = it
-        self.curve_residual = residual_c
-        self.head_residual = residual_h
-        self.converged = residual_c <= eps_c
-        
-        if not self.converged and do_iter:
-            self.warnings.append(
-                f"Кривая депрессии не сошлась за {it} итераций "
-                f"(невязка {residual_c:.3f} м > ε1={eps_c}).")
-        
-        self.calculate_darcy_vectors()
-        return self.heads
-
-    def _head_at_x(self, heads, x, z_hint):
-        xmin, _, xmax, _ = self.geom.bounds
-        dx = (xmax - xmin) / 60.0
-        idx = np.where(np.abs(self.nodes[:, 0] - x) < dx)[0]
-        if len(idx) == 0: return z_hint
-        w = 1.0 / (np.abs(self.nodes[idx, 1] - z_hint) + 0.05)
-        return float(np.average(heads[idx], weights=w))
-
-    def _extract_depression(self, heads):
-        xmin, ymin, xmax, ymax = self.geom.bounds
-        out = []
-        for x in np.linspace(xmin, xmax, 60):
-            idx = np.where(np.abs(self.nodes[:, 0] - x) < (xmax - xmin) / 50.0)[0]
-            best = None
-            for i in idx:
-                y, H = self.nodes[i, 1], heads[i]
-                if abs(H - y) < 0.35 and (best is None or y > best):
-                    best = y
-            if best is not None:
-                out.append((float(x), float(best)))
-        return out
-
-    def calculate_darcy_vectors(self):
-        if self.heads is None: return
-        h = self.heads[self.elements]
-        good = self._area > 1e-9
-        dHdx = np.zeros(len(self.elements))
-        dHdy = np.zeros(len(self.elements))
-        dHdx[good] = np.sum(h[good] * self._b[good], axis=1) / (2 * self._area[good])
-        dHdy[good] = np.sum(h[good] * self._c[good], axis=1) / (2 * self._area[good])
-        kxx, kzz, kxz = self.element_k[:, 0], self.element_k[:, 1], self.element_k[:, 2]
-        vx = -(kxx * dHdx + kxz * dHdy)
-        vz = -(kxz * dHdx + kzz * dHdy)
-        self.velocities = np.column_stack([vx, vz])
-
-    def element_centers(self):
-        return self.nodes[self.elements].mean(axis=1)
-
-    def equipotentials(self, levels=9):
-        """
-        Строит изолинии H=const.
-        ВАЖНО: Линии строятся только НИЖЕ кривой депрессии.
-        """
-        if self.heads is None: return []
-        hmin, hmax = float(self.heads.min()), float(self.heads.max())
-        if hmax - hmin < 1e-9: return []
-        
-        # Получаем функцию депрессии для проверки
-        dep_func = {}
-        for x, y in self.depression_curve:
-            dep_func[int(round(x*100))] = y
-            
-        def get_dep_y(x):
-            keys = sorted(dep_func.keys())
-            if not keys: return 1e9
-            kx = int(round(x*100))
-            if kx in dep_func: return dep_func[kx]
-            for i in range(len(keys)-1):
-                if keys[i] <= kx <= keys[i+1]:
-                    x1, x2 = keys[i]/100, keys[i+1]/100
-                    y1, y2 = dep_func[keys[i]], dep_func[keys[i+1]]
-                    if x2-x1 > 0:
-                        return y1 + (y2-y1)*(x-x1)/(x2-x1)
-            return 1e9
-
-        out = []
-        for lev in np.linspace(hmin, hmax, levels + 2)[1:-1]:
-            segs = []
-            for e in self.elements:
-                pts = []
-                cx, cy = self.nodes[e].mean(axis=0)
-                dep_y = get_dep_y(cx)
-                
-                if cy > dep_y + 0.1: 
+        tol_seg = max(tol_x, tol_y) * 1.4
+        for b in self.bc_list:
+            if not b.segment or len(b.segment) < 2:
+                continue
+            p1, p2 = b.segment[0], b.segment[1]
+            for idx, (x, y) in enumerate(self.nodes):
+                if not active_nodes[idx]:
                     continue
+                if not self._point_near_segment((x, y), p1, p2, tol_seg):
+                    continue
+                if b.kind == "impermeable":
+                    fixed.pop(idx, None)
+                elif b.kind == "head":
+                    fixed[idx] = ymin + float(b.value)
+                elif b.kind == "seepage":
+                    fixed[idx] = float(y)
+                elif b.kind == "water_level":
+                    wy = wt.y_at(float(x), default=ymin + float(b.value))
+                    fixed[idx] = float(wy)
 
-                for a, b in ((0, 1), (1, 2), (2, 0)):
-                    ha, hb = self.heads[e[a]], self.heads[e[b]]
-                    if (ha - lev) * (hb - lev) < 0:
+        if len(fixed) < 2:
+            left_nodes = [i for i, (x, _) in enumerate(self.nodes) if active_nodes[i] and abs(x - xmin) <= tol_x]
+            right_nodes = [i for i, (x, _) in enumerate(self.nodes) if active_nodes[i] and abs(x - xmax) <= tol_x]
+            if left_nodes:
+                fixed[left_nodes[0]] = ymin + (float(left_h) if left_h is not None else (ymax - ymin) * 0.7)
+            if right_nodes:
+                fixed[right_nodes[0]] = ymin + (float(right_h) if right_h is not None else 0.0)
+
+        return fixed
+
+    def _assemble_and_solve(self, fixed, active_nodes, prev_heads=None, grad_mags=None):
+        n_nodes = len(self.nodes)
+        K = np.zeros((n_nodes, n_nodes), dtype=float)
+        rhs = np.zeros(n_nodes, dtype=float)
+
+        gp = [-1.0 / math.sqrt(3.0), 1.0 / math.sqrt(3.0)]
+        for e_idx, elem in enumerate(self.elements):
+            pts = self.nodes[elem]
+            x0, x1 = pts[0, 0], pts[1, 0]
+            y0, y3 = pts[0, 1], pts[3, 1]
+            hx = max(1e-6, abs(x1 - x0))
+            hy = max(1e-6, abs(y3 - y0))
+            cx, cy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
+            kx, kz, _ = self._layer_k(cx, cy)
+            g_mag = float(grad_mags[e_idx]) if grad_mags is not None and e_idx < len(grad_mags) else 0.0
+            df = self._drain_factor_at(cx, cy, g_mag)
+            kx *= df
+            kz *= df
+
+            Ke = np.zeros((4, 4), dtype=float)
+            det_j = 0.25 * hx * hy
+            for xi in gp:
+                for eta in gp:
+                    dN_dxi = 0.25 * np.array([-(1 - eta), (1 - eta), (1 + eta), -(1 + eta)])
+                    dN_deta = 0.25 * np.array([-(1 - xi), -(1 + xi), (1 + xi), (1 - xi)])
+                    dN_dx = dN_dxi * (2.0 / hx)
+                    dN_dy = dN_deta * (2.0 / hy)
+                    B = np.vstack([dN_dx, dN_dy])
+                    D = np.array([[kx, 0.0], [0.0, kz]])
+                    Ke += (B.T @ D @ B) * det_j
+
+            for a in range(4):
+                ia = elem[a]
+                for b in range(4):
+                    K[ia, elem[b]] += Ke[a, b]
+
+        for i in range(n_nodes):
+            if not active_nodes[i]:
+                K[i, i] = 1.0
+                rhs[i] = 0.0
+
+        for idx, val in fixed.items():
+            K[idx, :] = 0.0
+            K[idx, idx] = 1.0
+            rhs[idx] = float(val)
+
+        heads = np.linalg.solve(K, rhs)
+
+        velocities = np.zeros((len(self.elements), 2), dtype=float)
+        grad_out = np.zeros(len(self.elements), dtype=float)
+        for e_idx, elem in enumerate(self.elements):
+            pts = self.nodes[elem]
+            hx = max(1e-6, abs(pts[1, 0] - pts[0, 0]))
+            hy = max(1e-6, abs(pts[3, 1] - pts[0, 1]))
+            h = heads[elem]
+            dh_dx = 0.5 * ((h[1] - h[0]) + (h[2] - h[3])) / hx
+            dh_dy = 0.5 * ((h[3] - h[0]) + (h[2] - h[1])) / hy
+            cx, cy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
+            kx, kz, _ = self._layer_k(cx, cy)
+            g_mag = math.hypot(dh_dx, dh_dy)
+            df = self._drain_factor_at(cx, cy, g_mag)
+            velocities[e_idx, 0] = -kx * df * dh_dx
+            velocities[e_idx, 1] = -kz * df * dh_dy
+            grad_out[e_idx] = g_mag
+
+        return heads, velocities, grad_out
+
+    def _find_water_slope_contact(self, wt, left_head_abs):
+        """Находит левую точку соприкосновения уровня воды (УГВ или left_head) с грунтом."""
+        xmin, _, xmax, _ = self.geom.bounds
+        xs_sample = np.linspace(xmin, xmax, 200)
+        for i in range(len(xs_sample) - 1):
+            x0, x1 = float(xs_sample[i]), float(xs_sample[i + 1])
+            top0 = self.geom.surface_y(x0)
+            top1 = self.geom.surface_y(x1)
+            if top0 is None or top1 is None:
+                continue
+            w0 = wt.y_at(x0, default=None)
+            w1 = wt.y_at(x1, default=None)
+            if w0 is None:
+                w0 = left_head_abs
+            if w1 is None:
+                w1 = left_head_abs
+            if w0 is None or w1 is None:
+                continue
+
+            d0 = w0 - top0
+            d1 = w1 - top1
+            if d0 >= -1e-6 and d1 <= 1e-6 and abs(d1 - d0) > 1e-9:
+                t = max(0.0, min(1.0, d0 / (d0 - d1)))
+                x_hit = x0 + t * (x1 - x0)
+                y_hit = top0 + t * (top1 - top0)
+                return (float(x_hit), float(y_hit))
+            if abs(d0) <= 1e-3:
+                return (float(x0), float(top0))
+
+        start_y = wt.y_at(xmin, default=left_head_abs)
+        if start_y is not None:
+            top_l = self.geom.surface_y(xmin)
+            if top_l is not None:
+                return (float(xmin), min(float(start_y), float(top_l)))
+        return None
+
+    def _extract_depression(self, xs, heads, active_nodes, wt):
+        xmin, ymin, xmax, ymax = self.geom.bounds
+        ny = max(1, len(self.nodes) // max(1, len(xs)))
+        nx = len(xs)
+        H_grid = heads.reshape((ny, nx))
+        curve = []
+
+        left_head_abs = self.settings.get("left_head_abs")
+        contact = self._find_water_slope_contact(wt, left_head_abs)
+        x_start = contact[0] if contact is not None else xmin
+        if contact is not None:
+            curve.append(contact)
+
+        for i, x in enumerate(xs):
+            if x < x_start - 1e-6:
+                continue
+            bot_y, top_y = self.geom.get_slope_height(float(x))
+            if bot_y is None or top_y is None:
+                continue
+            ys_col = self.nodes[i::nx, 1]
+            h_col = H_grid[:, i]
+            best_y = None
+            best_diff = float("inf")
+            for j in range(len(ys_col) - 1):
+                y0, y1 = ys_col[j], ys_col[j + 1]
+                h0, h1 = h_col[j], h_col[j + 1]
+                d0, d1 = h0 - y0, h1 - y1
+                if d0 * d1 <= 0 and abs(d1 - d0) > 1e-9:
+                    t = abs(d0) / (abs(d0) + abs(d1))
+                    best_y = y0 + t * (y1 - y0)
+                    break
+                diff = abs(d0)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_y = h0
+            if best_y is not None:
+                y_clamped = max(bot_y, min(top_y, float(best_y)))
+                if not curve or abs(x - curve[-1][0]) > 1e-6:
+                    curve.append((float(x), y_clamped))
+
+        seep_segs = []
+        if len(curve) >= 2:
+            xr, yr = curve[-1]
+            bot_r, _ = self.geom.get_slope_height(xr)
+            if bot_r is not None and yr > bot_r + 0.05 and abs(xr - xmax) <= (xs[1] - xs[0]) * 1.5:
+                seep_segs.append([(xr, bot_r), (xr, yr)])
+
+        return curve, seep_segs
+
+    def _extract_equipotentials(self, xs, heads, depression, levels=10):
+        def dep_y(x):
+            if not depression:
+                return 1e9
+            return float(np.interp(x, [p[0] for p in depression], [p[1] for p in depression]))
+
+        h_min, h_max = float(np.min(heads)), float(np.max(heads))
+        if abs(h_max - h_min) < 1e-6:
+            return []
+
+        levs = np.linspace(h_min, h_max, levels + 2)[1:-1]
+        out = []
+        for lev in levs:
+            segs = []
+            for elem in self.elements:
+                pts = self.nodes[elem]
+                hs = heads[elem]
+                hit_pts = []
+                for a in range(4):
+                    b = (a + 1) % 4
+                    ha, hb = hs[a], hs[b]
+                    if (ha - lev) * (hb - lev) <= 0 and abs(hb - ha) > 1e-9:
                         t = (lev - ha) / (hb - ha)
-                        pa, pb = self.nodes[e[a]], self.nodes[e[b]]
-                        pt = tuple(pa + t * (pb - pa))
-                        if pt[1] <= get_dep_y(pt[0]) + 0.1:
-                            pts.append(pt)
-                
-                if len(pts) == 2:
-                    segs.append((pts[0], pts[1], float(lev)))
+                        px = pts[a, 0] + t * (pts[b, 0] - pts[a, 0])
+                        py = pts[a, 1] + t * (pts[b, 1] - pts[a, 1])
+                        if py <= dep_y(px) + 1e-3:
+                            hit_pts.append((float(px), float(py)))
+                if len(hit_pts) >= 2:
+                    segs.append((hit_pts[0], hit_pts[1], lev))
             if segs:
                 out.append((float(lev), segs))
         return out
 
-    def streamlines(self, n_seeds=9, max_steps=600):
-        """Линии тока. Интегрирование поля скоростей."""
-        if self.velocities is None: self.calculate_darcy_vectors()
-        centers = self.element_centers()
-        if np.linalg.norm(self.velocities, axis=1).max() <= 0: return []
-        
+    def _trace_streamlines(self, xs, depression, n_lines=6):
+        if len(self.elements) == 0:
+            return []
         xmin, ymin, xmax, ymax = self.geom.bounds
-        
-        seeds = []
-        for i in range(n_seeds):
-            y_seed = ymin + (ymax - ymin) * (i + 1) / (n_seeds + 2)
-            if y_seed < (ymin + ymax)/2:
-                seeds.append((xmin + 0.1, y_seed))
+        centers, vx, vy, mags = self._elem_velocity_field()
+        if not centers:
+            return []
 
-        hstep = 0.02 * min(xmax - xmin, ymax - ymin)
+        c_arr = np.array(centers, dtype=float)
+        v_arr = np.column_stack([vx, vy])
+
         lines = []
-        
-        def is_saturated(x, y):
-            dep_y = ymin
-            for dx, dy in self.depression_curve:
-                if abs(dx - x) < (xmax-xmin)/20:
-                    dep_y = dy
-                    break
-            return y <= dep_y + 0.1
+        y_start_top = depression[0][1] if depression else (ymin + 0.7 * (ymax - ymin))
+        x_start = depression[0][0] if depression else xmin
+        starts_y = np.linspace(ymin + 0.1 * (y_start_top - ymin), max(ymin + 0.2, y_start_top - 0.1), n_lines)
 
-        for s in seeds:
-            p = np.array(s, float)
-            line = [tuple(p)]
-            for _ in range(max_steps):
-                if not is_point_in_poly(tuple(p), self.geom.points): break
-                if not is_saturated(p[0], p[1]): break
-                
-                j = int(np.argmin(np.linalg.norm(centers - p, axis=1)))
-                v = self.velocities[j]
-                nv = np.linalg.norm(v)
-                if nv < 1e-14: break
-                
-                p = p + v / nv * hstep
-                line.append(tuple(p))
-            if len(line) > 4:
+        step = max(0.15, (xmax - xmin) / 60.0)
+        for sy in starts_y:
+            x, y = float(x_start) + 0.05, float(sy)
+            line = [(x, y)]
+            for _ in range(180):
+                dists = np.hypot(c_arr[:, 0] - x, c_arr[:, 1] - y)
+                k = int(np.argmin(dists))
+                if dists[k] > step * 4.0:
+                    break
+                dx, dy = v_arr[k]
+                norm = math.hypot(dx, dy)
+                if norm < 1e-9:
+                    break
+                x += step * dx / norm
+                y += step * dy / norm
+                if not self.geom.contains((x, y)):
+                    break
+                if depression:
+                    dy_dep = float(np.interp(x, [p[0] for p in depression], [p[1] for p in depression]))
+                    if y > dy_dep:
+                        break
+                line.append((x, y))
+                if x >= xmax - step:
+                    break
+            if len(line) > 2:
                 lines.append(line)
         return lines
 
-    def boundary_discharges(self):
-        if self.velocities is None: self.calculate_darcy_vectors()
-        xmin, ymin, xmax, ymax = self.geom.bounds
-        centers = self.element_centers()
-        tol = max(1e-6, (xmax - xmin) * 0.02)
-        q = {"left": 0.0, "right": 0.0, "bottom": 0.0, "top": 0.0}
-        edge_count = {}
-        for ei, e in enumerate(self.elements):
-            for a, b in ((0, 1), (1, 2), (2, 0)):
-                key = tuple(sorted((int(e[a]), int(e[b]))))
-                edge_count[key] = edge_count.get(key, 0) + 1
-        for (i, j), cnt in edge_count.items():
-            if cnt != 1: continue
-            p1, p2 = self.nodes[i], self.nodes[j]
-            mid = (p1 + p2) / 2.0
-            L = float(np.linalg.norm(p2 - p1))
-            ei = int(np.argmin(np.linalg.norm(centers - mid, axis=1)))
-            v = self.velocities[ei]
-            n = np.array([p2[1] - p1[1], -(p2[0] - p1[0])])
-            nn = np.linalg.norm(n)
-            if nn < 1e-12: continue
-            n /= nn
-            third = [k for k in range(3) if int(self.elements[ei][k]) not in (i, j)]
-            if third:
-                inner = self.nodes[self.elements[ei][third[0]]]
-                if np.dot(n, inner - mid) > 0: n = -n
-            flux = float(np.dot(v, n)) * L
-            if abs(mid[0] - xmin) <= tol: q["left"] += flux
-            elif abs(mid[0] - xmax) <= tol: q["right"] += flux
-            elif abs(mid[1] - ymin) <= tol: q["bottom"] += flux
-            else: q["top"] += flux
-        q["imbalance"] = q["left"] + q["right"] + q["bottom"] + q["top"]
-        return q
+    def _elem_velocity_field(self):
+        centers, vx, vy, mags = [], [], [], []
+        for elem, vel in zip(self.elements, self.velocities):
+            pts = self.nodes[elem]
+            centers.append((float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))))
+            vx.append(float(vel[0]))
+            vy.append(float(vel[1]))
+            mags.append(float(math.hypot(vel[0], vel[1])))
+        return centers, vx, vy, mags
 
-    def point_discharges(self, nx=12, ny=8):
-        if self.velocities is None: self.calculate_darcy_vectors()
-        centers = self.element_centers()
-        xmin, ymin, xmax, ymax = self.geom.bounds
-        rows = []
-        for i in range(nx):
-            x = xmin + (xmax - xmin) * (i + 0.5) / nx
-            for j in range(ny):
-                y = ymin + (ymax - ymin) * (j + 0.5) / ny
-                if not is_point_in_poly((x, y), self.geom.points): continue
-                ei = int(np.argmin(np.linalg.norm(centers - [x, y], axis=1)))
-                vx, vy = self.velocities[ei]
-                kxx, kzz, kxz = self.element_k[ei]
-                rows.append({"x": x, "y": y, "H": float(self._head_at_x(self.heads, x, y)),
-                             "vx": float(vx), "vy": float(vy), "v": float(math.hypot(vx, vy)),
-                             "k_x": float(kxx), "k_z": float(kzz)})
-        return rows
+    def _compute_discharge(self, xs, heads, bc):
+        xmin, _, xmax, _ = self.geom.bounds
+        tol = (xs[1] - xs[0]) * 0.6 if len(xs) > 1 else 0.25
+        q_left = q_right = q_bottom = q_top = 0.0
+        point_discharges = []
 
-    def seepage_face(self):
-        if self.heads is None: return []
-        xmin, ymin, xmax, ymax = self.geom.bounds
-        tol = max(1e-6, (xmax - xmin) * 0.02)
-        pts = [(float(self.nodes[i, 1]), float(self.heads[i]))
-               for i in range(len(self.nodes)) if abs(self.nodes[i, 0] - xmax) <= tol]
-        pts.sort()
-        segs, cur = [], []
-        for y, H in pts:
-            if H >= y - 1e-6: cur.append((xmax, y))
+        for elem, vel in zip(self.elements, self.velocities):
+            pts = self.nodes[elem]
+            hx = max(1e-6, abs(pts[1, 0] - pts[0, 0]))
+            hy = max(1e-6, abs(pts[3, 1] - pts[0, 1]))
+            cx, cy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
+            h_avg = float(np.mean(heads[elem]))
+            kx, kz, _ = self._layer_k(cx, cy)
+            vx, vy = float(vel[0]), float(vel[1])
+            speed = math.hypot(vx, vy)
+
+            if abs(cx - xmin) <= tol * 1.5:
+                q_left += abs(vx) * hy
+            if abs(cx - xmax) <= tol * 1.5:
+                q_right += abs(vx) * hy
+            if abs(cy - self.geom.bounds[1]) <= tol * 1.5:
+                q_bottom += vy * hx
+            if abs(cy - self.geom.bounds[3]) <= tol * 1.5:
+                q_top += vy * hx
+
+            point_discharges.append({
+                "x": cx, "y": cy, "H": h_avg,
+                "vx": vx, "vy": vy, "v": speed,
+                "k_x": kx, "k_z": kz,
+            })
+
+        imbalance = q_left - q_right - q_top - abs(q_bottom)
+        return {
+            "left": q_left,
+            "right": q_right,
+            "bottom": q_bottom,
+            "top": q_top,
+            "imbalance": imbalance,
+        }, point_discharges
+
+    def solve(self, water_points=None, bc=None, custom_bc=None, drains=None):
+        bc = dict(bc or {})
+        self.bc_list = [BoundaryCondition.from_dict(d) if isinstance(d, dict) else d for d in (custom_bc or [])]
+        raw_drains = drains if drains is not None else self.settings.get("drains", [])
+        self.drains = [DrainageZone.from_dict(d) if isinstance(d, dict) else d for d in (raw_drains or [])]
+
+        ppm = float(self.settings.get("points_per_meter", 2.0))
+        max_iter = int(self.settings.get("max_iter", 40))
+        eps_curve = float(self.settings.get("eps_curve", 0.02))
+        dep_iter = bool(self.settings.get("depression_iterations", True))
+
+        xs, ys, active_nodes = self._build_grid(ppm)
+        if len(self.elements) == 0:
+            return None
+
+        wt = WaterTable(water_points or [])
+        _, ymin, _, _ = self.geom.bounds
+        left_h = bc.get("left_head")
+        self.settings["left_head_abs"] = (ymin + float(left_h)) if left_h is not None else None
+
+        anisotropic = any(abs(l.k_x - l.k_z) > 1e-6 or abs(l.anisotropy_angle) > 1e-6 for l in self.layers.active())
+        warnings = []
+        if anisotropic:
+            warnings.append("Обнаружена анизотропия k_x ≠ k_z: линии тока ортогональны эквипотенциалям строго при k_x = k_z.")
+
+        dep_curve = []
+        seep_segs = []
+        prev_heads = None
+        grad_mags = None
+        curve_residual = 0.0
+        converged = False
+        iters = 0
+
+        n_iters = max_iter if dep_iter else 1
+        for it in range(n_iters):
+            iters = it + 1
+            dep_fn = (
+                (lambda x, c=dep_curve: float(np.interp(x, [p[0] for p in c], [p[1] for p in c])))
+                if dep_curve
+                else (lambda x: wt.y_at(x, default=1e9))
+            )
+            fixed = self._collect_dirichlet(xs, ys, active_nodes, bc, wt, dep_fn)
+            heads, velocities, grad_mags = self._assemble_and_solve(fixed, active_nodes, prev_heads, grad_mags)
+
+            self.head_residual = float(np.max(np.abs(heads - prev_heads))) if prev_heads is not None else 1.0
+            new_dep, seep_segs = self._extract_depression(xs, heads, active_nodes, wt)
+
+            if dep_curve and new_dep:
+                xs_c = [p[0] for p in dep_curve]
+                ys_c = [p[1] for p in dep_curve]
+                interp_new = np.interp(xs_c, [p[0] for p in new_dep], [p[1] for p in new_dep])
+                curve_residual = float(np.max(np.abs(np.array(ys_c) - interp_new)))
             else:
-                if len(cur) > 1: segs.append(cur)
-                cur = []
-        if len(cur) > 1: segs.append(cur)
-        return segs
+                curve_residual = 1.0 if it == 0 else 0.0
+
+            dep_curve = new_dep
+            prev_heads = heads.copy()
+
+            if dep_iter and it > 0 and curve_residual <= eps_curve and self.head_residual <= eps_curve:
+                converged = True
+                break
+        if not dep_iter:
+            converged = True
+
+        self.heads = heads
+        self.velocities = velocities
+
+        equipotentials = self._extract_equipotentials(xs, heads, dep_curve, levels=10)
+        streamlines = self._trace_streamlines(xs, dep_curve, n_lines=6)
+        discharge, point_discharges = self._compute_discharge(xs, heads, bc)
+
+        return FiltrationResult(
+            nodes=self.nodes,
+            elements=self.elements,
+            heads=heads,
+            velocities=velocities,
+            depression=dep_curve,
+            equipotentials=equipotentials,
+            streamlines=streamlines,
+            seepage_segments=seep_segs,
+            discharge=discharge,
+            point_discharges=point_discharges,
+            iterations=iters,
+            curve_residual=curve_residual,
+            head_residual=self.head_residual,
+            converged=converged,
+            warnings=warnings,
+            anisotropic=anisotropic,
+        )
+
 
 class FiltrationCalculator:
-    def __init__(self, points, layers=None, points_per_meter=None, settings=None):
-        self.solver = FEMFiltrationSolver(settings)
-        self.points = points
-        self.layers = layers
-        self.ppm = points_per_meter
-        self.error = None
+    def __init__(self, points, layers=None, points_per_meter=2.0, settings=None):
+        self.geom = SlopeGeometry(points)
+        self.layers = layers if isinstance(layers, LayerCollection) else LayerCollection.from_list(layers or [])
+        self.settings = dict(settings or {})
+        self.settings.setdefault("points_per_meter", points_per_meter)
+        self.error = ""
+        self.solver = FEMFiltrationSolver(self.geom, self.layers, settings=self.settings)
 
-    def solve(self, water_points=None, bc=None, custom_bc=None, **kwargs):
+    def solve(self, water_points=None, bc=None, custom_bc=None, drains=None):
+        self.error = ""
+        if not self.geom.valid:
+            self.error = "Некорректный контур (нужно минимум 3 точки)."
+            return None
         try:
-            self.solver.generate_mesh(self.points, self.layers, self.ppm)
-            self.solver.solve(water_points, bc, custom_bc)
-            s = self.solver
-            res = FiltrationResult(
-                nodes=s.nodes, elements=s.elements, heads=s.heads,
-                velocities=s.velocities, centers=s.element_centers(),
-                speeds=np.linalg.norm(s.velocities, axis=1),
-                depression=s.depression_curve,
-                equipotentials=s.equipotentials(levels=9),
-                streamlines=s.streamlines(n_seeds=9),
-                seepage_segments=s.seepage_face(),
-                discharge=s.boundary_discharges(),
-                iterations=s.iterations, curve_residual=s.curve_residual,
-                head_residual=s.head_residual, converged=s.converged,
-                bc_summary=[], warnings=list(s.warnings),
-                point_discharges=s.point_discharges())
+            res = self.solver.solve(water_points=water_points, bc=bc, custom_bc=custom_bc, drains=drains)
+            if res is None:
+                self.error = "Не удалось построить активные элементы сетки."
             return res
         except Exception as exc:
             self.error = str(exc)
